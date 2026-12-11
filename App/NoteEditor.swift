@@ -360,6 +360,8 @@ struct NoteEditor: View {
             }
             .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !annotation.hasDrawing)
             Divider()
+            Button("Delete highlight", systemImage: "trash", role: .destructive, action: deleteHighlight)
+            Divider()
             Text("⌘B Bold · ⌘I Italic · ⌘U Underline")
             Text("⌘K Link · ⇧⌘X Strikethrough")
             Text("⌥⌘1 Heading · ⌥⌘0 Body")
@@ -536,28 +538,28 @@ struct NoteEditor: View {
 
     private var footer: some View {
         HStack {
-            Button(role: .destructive) {
-                saveWork?.cancel()
-                drawingWork?.cancel()
-                onDelete()
-                guard model.annotation(with: annotation.id) == nil else {
-                    saveStatus = .failed(model.errorMessage ?? "Couldn’t delete the note. Your recording has been kept.")
-                    return
-                }
-                didDelete = true
-                audioStartTask?.cancel()
-                audioDraftID = nil
-                editorSession = UUID()
-                drawingController.onSceneChanged = nil
-                drawingController.tearDown()
-                onClose()
+            Button {
+                switchMode(.sketches)
             } label: {
-                Image(systemName: "trash")
+                Image(systemName: "pencil.tip")
                     .frame(width: 30, height: 30)
             }
-            .buttonStyle(QuietIconButtonStyle(theme: theme, destructive: true))
-            .help("Delete highlight")
-            .accessibilityLabel("Delete highlight")
+            .buttonStyle(QuietIconButtonStyle(theme: theme))
+            .help("Draw and browse sketches")
+            .accessibilityLabel("Draw and browse sketches")
+            .disabled(reminderDraft != nil || mode == .sketches)
+
+            Button {
+                createAudio(at: selectedRange)
+            } label: {
+                Image(systemName: "mic")
+                    .frame(width: 30, height: 30)
+            }
+            .buttonStyle(QuietIconButtonStyle(theme: theme))
+            .help("Record audio")
+            .accessibilityLabel("Record audio")
+            .disabled(reminderDraft != nil || audioDraftID != nil || mode == .draw)
+
             Spacer()
             Text(saveStatus.label)
                 .font(.caption2)
@@ -586,6 +588,23 @@ struct NoteEditor: View {
                 .fill(theme.border.opacity(0.72))
                 .frame(height: 1)
         }
+    }
+
+    private func deleteHighlight() {
+        saveWork?.cancel()
+        drawingWork?.cancel()
+        onDelete()
+        guard model.annotation(with: annotation.id) == nil else {
+            saveStatus = .failed(model.errorMessage ?? "Couldn’t delete the note. Your recording has been kept.")
+            return
+        }
+        didDelete = true
+        audioStartTask?.cancel()
+        audioDraftID = nil
+        editorSession = UUID()
+        drawingController.onSceneChanged = nil
+        drawingController.tearDown()
+        onClose()
     }
 
     private var dockSymbol: String {
@@ -1242,11 +1261,10 @@ struct NoteEditor: View {
 
 private struct QuietIconButtonStyle: ButtonStyle {
     let theme: ReaderTheme
-    var destructive = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(destructive ? Color.red.opacity(0.9) : theme.uiForeground.opacity(0.86))
+            .foregroundStyle(theme.uiForeground.opacity(0.86))
             .background(
                 RoundedRectangle(cornerRadius: 6)
                     .fill(background(configuration: configuration))

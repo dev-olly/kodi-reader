@@ -12,6 +12,7 @@ final class ChatController {
     var isStreaming = false { didSet { if oldValue && !isStreaming { onStreamStopped?() } } }
     var onStreamStopped: (() -> Void)?
     var errorMessage: String?
+    private var visualAccessAccount: UUID?
     /// Set by the panel so Cmd+L can park the caret in the composer.
     var shouldFocusComposer = false
 
@@ -88,7 +89,24 @@ final class ChatController {
         pendingReferences.removeAll { $0.id == id }
     }
 
-    func send(prompt: String? = nil) {
+    var hasVisualAccess: Bool {
+        auth.userID != nil && visualAccessAccount == auth.userID
+    }
+
+    func refreshVisualAccess() async {
+        visualAccessAccount = nil
+        guard let account = auth.userID, let config = configStore.selectedConfig else { return }
+        do {
+            let token = try await auth.accessToken()
+            let available = try await service.hasVisualAccess(config: config, accessToken: token)
+            guard available, !Task.isCancelled, account == auth.userID else { return }
+            visualAccessAccount = account
+        } catch {
+            // Optional capability. Ordinary Ask AI stays available if discovery fails.
+        }
+    }
+
+    func send(prompt: String? = nil, visual: Bool = false) {
         let text = (prompt ?? input).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isStreaming, !auth.isChangingAccount else { return }
         guard auth.isSignedIn else {
@@ -101,6 +119,11 @@ final class ChatController {
             errorMessage = AIChatError.noModel.localizedDescription
             return
         }
+
+        let visualRequest = hasVisualAccess && (visual || text.range(
+            of: #"(?i)^\s*(?:please\s+)?(?:animate\b|visuali[sz]e\b|draw\b|illustrate\b|(?:show me|make|create|generate|give me)\s+(?:(?:a|an|the|me)\s+)*(?:diagram|illustration|animation|flowchart)\b)"#,
+            options: .regularExpression
+        ) != nil)
 
         let references = pendingReferences
         errorMessage = nil
@@ -134,7 +157,8 @@ final class ChatController {
                     context: context,
                     history: history,
                     userText: text,
-                    references: references
+                    references: references,
+                    visual: visualRequest
                 )
                 for try await token in stream {
                     guard self.operationID == operation, !Task.isCancelled else { return }

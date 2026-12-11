@@ -1,5 +1,6 @@
 import AppKit
 import EpubKit
+import ReaderUI
 import SwiftUI
 
 /// Conversation surface in the shared reading workspace.
@@ -15,7 +16,7 @@ struct AskAIPanel: View {
     @State private var promptEditorError: String?
 
     private let quickPrompts: [(title: String, text: String)] = [
-        ("ELI5", "Explain this in simple language, as if I were new to the topic. Define any jargon and give a concrete example."),
+        ("ELI5", "Explain this in plain language in a few short sentences. Define only essential jargon."),
         ("Summary", "Summarize the main point of this passage or section in a few sentences."),
         ("Key ideas", "What are the key ideas here? Give me a short bullet list."),
         ("Critique", "What assumptions does the author make here, and what are the strongest objections?")
@@ -31,6 +32,9 @@ struct AskAIPanel: View {
             composer
         }
         .background(model.settings.theme.surface)
+        .task(id: model.isShowingAskAI ? model.aiAuth.userID : nil) {
+            if model.isShowingAskAI { await model.chat.refreshVisualAccess() }
+        }
         .onChange(of: model.chat.shouldFocusComposer) { _, should in
             if should {
                 composerFocused = true
@@ -282,7 +286,8 @@ struct AskAIPanel: View {
                         .controlSize(.small)
                 } else {
                     SelectableAIAnswer(
-                        markdown: message.text
+                        markdown: message.text,
+                        isStreaming: model.chat.isStreaming && message.id == model.chat.messages.last?.id
                     )
                 }
             } else {
@@ -406,6 +411,16 @@ struct AskAIPanel: View {
         HStack(spacing: 6) {
             ScrollView(.horizontal) {
                 HStack(spacing: 6) {
+                    if model.chat.hasVisualAccess {
+                        promptBadge("Visualize", systemImage: "point.3.connected.trianglepath.dotted") {
+                            if model.chat.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                model.chat.send(prompt: "Visualize the current passage or the last idea we discussed.", visual: true)
+                            } else {
+                                model.chat.send(visual: true)
+                            }
+                        }
+                        .help("Create a diagram or animation with Claude")
+                    }
                     ForEach(quickPrompts, id: \.title) { prompt in
                         promptBadge(prompt.title, systemImage: nil) {
                             model.chat.send(prompt: prompt.text)
@@ -568,6 +583,7 @@ struct AskAIPanel: View {
 /// selection to the note that opened Ask AI.
 private struct SelectableAIAnswer: View {
     let markdown: String
+    let isStreaming: Bool
 
     @Environment(AppModel.self) private var model
     @State private var selection: String?
@@ -580,9 +596,26 @@ private struct SelectableAIAnswer: View {
     @State private var confirmationGeneration = 0
 
     var body: some View {
+        let reply = AIVisualReply(markdown, isStreaming: isStreaming)
+        VStack(alignment: .leading, spacing: 12) {
+            if !reply.prose.isEmpty { selectableProse(reply.prose) }
+            if let visual = reply.visual {
+                AIVisualCard(visual: visual, theme: model.settings.theme)
+                    .id(visual)
+            } else if reply.isPreparing {
+                ProgressView("Preparing visual…").controlSize(.small)
+            } else if reply.isUnavailable {
+                Text("The visual couldn’t be displayed.")
+                    .font(.caption)
+                    .foregroundStyle(model.settings.theme.muted)
+            }
+        }
+    }
+
+    private func selectableProse(_ prose: String) -> some View {
         SelectableAIText(
-            markdown: markdown,
-            isDark: model.settings.theme.isDark,
+            markdown: prose,
+            theme: model.settings.theme,
             clearSelectionToken: clearSelectionToken,
             onSelectionChange: { selected, rect in
                 selection = selected
@@ -718,7 +751,7 @@ private struct SelectableAIAnswer: View {
 /// not expose. The view remains read-only and sizes itself to its answer.
 private struct SelectableAIText: NSViewRepresentable {
     let markdown: String
-    let isDark: Bool
+    let theme: ReaderTheme
     let clearSelectionToken: Int
     let onSelectionChange: (String?, CGRect?) -> Void
 
@@ -728,6 +761,8 @@ private struct SelectableAIText: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSTextView {
         let textView = NSTextView()
+        // Use TextKit 1 from the start so AppKit lays out NSTextTable blocks.
+        _ = textView.layoutManager
         textView.delegate = context.coordinator
         textView.isEditable = false
         textView.isSelectable = true
@@ -746,13 +781,13 @@ private struct SelectableAIText: NSViewRepresentable {
         textView.setAccessibilityLabel("AI answer")
 
         context.coordinator.textView = textView
-        context.coordinator.update(markdown: markdown, isDark: isDark)
+        context.coordinator.update(markdown: markdown, theme: theme)
         return textView
     }
 
     func updateNSView(_ textView: NSTextView, context: Context) {
         context.coordinator.parent = self
-        context.coordinator.update(markdown: markdown, isDark: isDark)
+        context.coordinator.update(markdown: markdown, theme: theme)
         if context.coordinator.lastClearSelectionToken != clearSelectionToken {
             context.coordinator.lastClearSelectionToken = clearSelectionToken
             context.coordinator.textView?.setSelectedRange(NSRange(location: 0, length: 0))
@@ -783,7 +818,7 @@ private struct SelectableAIText: NSViewRepresentable {
         var parent: SelectableAIText
         weak var textView: NSTextView?
         var renderedMarkdown: String?
-        var renderedIsDark: Bool?
+        var renderedTheme: ReaderTheme?
         var lastClearSelectionToken: Int
 
         init(_ parent: SelectableAIText) {
@@ -791,13 +826,13 @@ private struct SelectableAIText: NSViewRepresentable {
             lastClearSelectionToken = parent.clearSelectionToken
         }
 
-        func update(markdown: String, isDark: Bool) {
-            guard renderedMarkdown != markdown || renderedIsDark != isDark,
+        func update(markdown: String, theme: ReaderTheme) {
+            guard renderedMarkdown != markdown || renderedTheme != theme,
                   let textView
             else { return }
             renderedMarkdown = markdown
-            renderedIsDark = isDark
-            textView.textStorage?.setAttributedString(Self.render(markdown, isDark: isDark))
+            renderedTheme = theme
+            textView.textStorage?.setAttributedString(AIAnswerMarkdown.render(markdown, theme: theme))
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
@@ -807,6 +842,7 @@ private struct SelectableAIText: NSViewRepresentable {
             var selectionRect: CGRect?
             if range.length > 0 {
                 let value = (textView.string as NSString).substring(with: range)
+                    .replacingOccurrences(of: "\u{2028}", with: "\n")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 selected = value.isEmpty ? nil : value
                 if selected != nil,
@@ -837,30 +873,624 @@ private struct SelectableAIText: NSViewRepresentable {
             }
         }
 
-        private static func render(_ markdown: String, isDark: Bool) -> NSAttributedString {
-            let value = NSMutableAttributedString(
-                attributedString: RichNoteCodec.decode(markdown, dark: isDark)
-            )
-            let fullRange = NSRange(location: 0, length: value.length)
-            value.enumerateAttribute(.font, in: fullRange) { fontValue, range, _ in
-                let original = fontValue as? NSFont ?? .systemFont(ofSize: 16)
-                let traits = original.fontDescriptor.symbolicTraits
-                var font: NSFont = traits.contains(.monoSpace)
-                    ? .monospacedSystemFont(ofSize: 15.5, weight: .regular)
-                    : .systemFont(ofSize: 16)
-                if traits.contains(.bold) {
-                    font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
-                }
-                if traits.contains(.italic) {
-                    font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
-                }
-                value.addAttribute(.font, value: font, range: range)
-            }
-            let paragraph = NSMutableParagraphStyle()
-            paragraph.lineSpacing = 5
-            paragraph.paragraphSpacing = 8
-            value.addAttribute(.paragraphStyle, value: paragraph, range: fullRange)
-            return value
+    }
+}
+
+/// Read-only Markdown for AI answers. Keep the output in a single native text
+/// view so selection can span paragraphs, lists, tables, and diagrams.
+enum AIAnswerMarkdown {
+    static func render(_ markdown: String, theme: ReaderTheme) -> NSAttributedString {
+        let ink = NSColor(theme.uiForeground)
+        let accent = NSColor(theme.accent)
+        let bodyFont = NSFont.systemFont(ofSize: 15)
+        let base: [NSAttributedString.Key: Any] = [.font: bodyFont, .foregroundColor: ink]
+        guard let parsed = try? AttributedString(markdown: markdown) else {
+            return NSAttributedString(string: markdown, attributes: base)
         }
+
+        let output = NSMutableAttributedString()
+        var previousBlock: Int?
+        var previousItem: Int?
+        var tables: [Int: NSTextTable] = [:]
+        var paragraph = NSMutableParagraphStyle()
+
+        for run in parsed.runs {
+            let components = run.presentationIntent?.components ?? []
+            let block = components.first
+            let intent = run.inlinePresentationIntent ?? []
+            let isNewBlock = output.length == 0 || previousBlock != block?.identity
+            var attributes = base
+            var font = bodyFont
+            var text = String(parsed[run.range].characters)
+            var marker = ""
+            let isQuote = components.contains { if case .blockQuote = $0.kind { return true }; return false }
+            let table = components.first { if case .table = $0.kind { return true }; return false }
+            let isTableHeader = components.contains { if case .tableHeaderRow = $0.kind { return true }; return false }
+
+            if isNewBlock {
+                if output.length > 0 {
+                    output.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: paragraph, .font: bodyFont]))
+                }
+                paragraph = NSMutableParagraphStyle()
+                paragraph.lineSpacing = 3
+                paragraph.paragraphSpacing = 8
+
+                if let itemIndex = components.firstIndex(where: {
+                    if case .listItem = $0.kind { return true }; return false
+                }), case let .listItem(number) = components[itemIndex].kind {
+                    let item = components[itemIndex]
+                    let depth = components.filter { if case .listItem = $0.kind { return true }; return false }.count
+                    let inset = CGFloat(depth - 1) * 16 + (isQuote ? 12 : 0)
+                    paragraph.firstLineHeadIndent = inset
+                    paragraph.headIndent = inset + 27
+                    paragraph.tabStops = [NSTextTab(textAlignment: .left, location: inset + 27)]
+                    paragraph.paragraphSpacing = 3
+                    if previousItem != item.identity {
+                        if case .orderedList? = components.dropFirst(itemIndex + 1).first?.kind {
+                            marker = "\(number).\t"
+                        } else {
+                            marker = "•\t"
+                        }
+                    } else {
+                        paragraph.firstLineHeadIndent = paragraph.headIndent
+                    }
+                    previousItem = item.identity
+                } else if isQuote {
+                    paragraph.firstLineHeadIndent = 12
+                    paragraph.headIndent = 12
+                }
+
+                if case let .tableCell(column)? = block?.kind,
+                   let table, case let .table(columns) = table.kind {
+                    let grid = tables[table.identity] ?? NSTextTable()
+                    grid.numberOfColumns = columns.count
+                    grid.collapsesBorders = true
+                    tables[table.identity] = grid
+                    let row = components.compactMap { component -> Int? in
+                        if case let .tableRow(index) = component.kind { return index }
+                        return nil
+                    }.first ?? 0
+                    let cell = NSTextTableBlock(table: grid, startingRow: row, rowSpan: 1, startingColumn: column, columnSpan: 1)
+                    cell.setWidth(6, type: .absoluteValueType, for: .padding)
+                    cell.setWidth(1, type: .absoluteValueType, for: .border)
+                    cell.setBorderColor(ink.withAlphaComponent(0.14))
+                    cell.backgroundColor = accent.withAlphaComponent(isTableHeader ? 0.12 : 0.03)
+                    paragraph.textBlocks = [cell]
+                    paragraph.paragraphSpacing = 0
+                    if columns.indices.contains(column) {
+                        switch columns[column].alignment {
+                        case .left: paragraph.alignment = .left
+                        case .center: paragraph.alignment = .center
+                        case .right: paragraph.alignment = .right
+                        @unknown default: break
+                        }
+                    }
+                } else if case .codeBlock? = block?.kind {
+                    let panel = NSTextTable()
+                    panel.numberOfColumns = 1
+                    let cell = NSTextTableBlock(table: panel, startingRow: 0, rowSpan: 1, startingColumn: 0, columnSpan: 1)
+                    cell.setWidth(9, type: .absoluteValueType, for: .padding)
+                    cell.setWidth(5, type: .absoluteValueType, for: .margin, edge: .maxY)
+                    cell.backgroundColor = accent.withAlphaComponent(0.09)
+                    paragraph.textBlocks = [cell]
+                    paragraph.lineSpacing = 2
+                }
+            }
+
+            switch block?.kind {
+            case let .header(level):
+                font = .systemFont(ofSize: level == 1 ? 20 : level == 2 ? 18 : 15, weight: .semibold)
+            case .codeBlock:
+                font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+                if text.hasSuffix("\n") { text.removeLast() }
+                // Keep the entire fence in one cell, with its original line breaks.
+                text = text.replacingOccurrences(of: "\n", with: "\u{2028}")
+            case .thematicBreak:
+                attributes[.foregroundColor] = accent.withAlphaComponent(0.60)
+            default:
+                if isTableHeader { font = .systemFont(ofSize: 15, weight: .semibold) }
+            }
+
+            if intent.contains(.code) {
+                font = .monospacedSystemFont(ofSize: 13, weight: .medium)
+                attributes[.backgroundColor] = accent.withAlphaComponent(0.10)
+            }
+            if intent.contains(.stronglyEmphasized) {
+                font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
+            }
+            if intent.contains(.emphasized) || isQuote {
+                font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+            }
+            if intent.contains(.strikethrough) { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+            if let link = run.link ?? run.imageURL, let scheme = link.scheme?.lowercased(),
+               ["https", "http", "mailto"].contains(scheme) {
+                attributes[.link] = link
+            }
+            if intent.contains(.lineBreak) { text = "\n" }
+
+            attributes[.font] = font
+            attributes[.paragraphStyle] = paragraph
+            if !marker.isEmpty {
+                output.append(NSAttributedString(string: marker, attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold),
+                    .foregroundColor: accent,
+                    .paragraphStyle: paragraph,
+                ]))
+            }
+            output.append(NSAttributedString(string: text, attributes: attributes))
+            previousBlock = block?.identity
+        }
+        return output
+    }
+}
+
+/// The model supplies content. Kodi owns layout, interaction, and playback.
+private struct AIVisual: Decodable, Hashable {
+    enum Kind: String, Decodable { case relationship, sequence }
+
+    struct Item: Decodable, Hashable {
+        let label: String
+        let caption: String
+        let transfer: Transfer?
+        let states: [String]?
+    }
+
+    struct Transfer: Decodable, Hashable {
+        let from: String
+        let to: String
+        let label: String
+
+        var isValid: Bool {
+            AIVisual.isLabel(from, limit: 32)
+                && AIVisual.isLabel(to, limit: 32)
+                && AIVisual.isLabel(label, limit: 48)
+                && from != to
+        }
+    }
+
+    let kind: Kind
+    let title: String
+    let hub: String?
+    let items: [Item]
+    let actors: [String]?
+
+    var sceneActors: [String]? {
+        guard kind == .sequence, let actors, (2...4).contains(actors.count),
+              Set(actors).count == actors.count,
+              actors.allSatisfy({ Self.isLabel($0, limit: 24) }),
+              items.allSatisfy({ item in
+                  item.states?.count == actors.count
+                  && item.states?.allSatisfy { Self.isLabel($0, limit: 32) } == true
+              })
+        else { return nil }
+        return actors
+    }
+
+    var isValid: Bool {
+        let maximumItems = kind == .relationship ? 4 : 5
+        return (2...maximumItems).contains(items.count)
+            && Self.isLabel(title, limit: 80)
+            && (kind == .sequence || hub.map { Self.isLabel($0, limit: 48) } == true)
+            && items.allSatisfy { Self.isLabel($0.label, limit: 48) && Self.isLabel($0.caption, limit: 180) }
+    }
+
+    private static func isLabel(_ text: String, limit: Int) -> Bool {
+        text.count <= limit && !text.trimmingCharacters(in: .whitespaces).isEmpty
+            && !text.contains(where: \.isNewline)
+    }
+}
+
+private struct AIVisualReply {
+    let prose: String
+    let visual: AIVisual?
+    let isPreparing: Bool
+    let isUnavailable: Bool
+
+    init(_ markdown: String, isStreaming: Bool) {
+        // Foundation recognizes fences only at valid Markdown block boundaries.
+        // Reuse its parser so an example containing a nested fence stays code.
+        guard markdown.contains("kodi-visual"),
+              let parsed = try? AttributedString(markdown: markdown, options: .init(appliesSourcePositionAttributes: true)),
+              let block = parsed.runs.first(where: {
+                  if case .codeBlock(languageHint: "kodi-visual")? = $0.presentationIntent?.components.first?.kind { return true }
+                  return false
+              }),
+              let source = block.markdownSourcePosition,
+              let range = Range(source, in: markdown)
+        else {
+            prose = markdown
+            visual = nil
+            isPreparing = false
+            isUnavailable = false
+            return
+        }
+
+        var reply = markdown
+        reply.removeSubrange(range)
+        prose = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payload = String(parsed[block.range].characters)
+        let decoded = payload.utf8.count <= 4096 ? try? JSONDecoder().decode(AIVisual.self, from: Data(payload.utf8)) : nil
+        visual = decoded.flatMap { $0.isValid ? $0 : nil }
+        isPreparing = visual == nil && isStreaming
+        isUnavailable = visual == nil && !isStreaming
+    }
+}
+
+private struct AIVisualCard: View {
+    let visual: AIVisual
+    let theme: ReaderTheme
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var step = 0
+    @State private var playing = false
+    @State private var transferRun = 0
+    @State private var transferProgress: CGFloat = 0
+    @Namespace private var flowPath
+
+    private var lastStep: Int { visual.items.count - 1 }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(visual.title)
+                .font(.system(size: 15, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+
+            if visual.kind == .relationship, let hub = visual.hub {
+                relationship(hub)
+            } else {
+                sequence
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(theme.accent.opacity(0.04), in: .rect(cornerRadius: 12))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(theme.border, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .task(id: playing) {
+            guard playing else { return }
+            while step < lastStep {
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                guard !Task.isCancelled else { return }
+                move(to: step + 1)
+            }
+            playing = false
+        }
+        .onDisappear { playing = false }
+    }
+
+    private func relationship(_ hub: String) -> some View {
+        VStack(spacing: 0) {
+            Text(hub)
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(theme.accent.opacity(0.14), in: .rect(cornerRadius: 7))
+
+            GeometryReader { geometry in
+                let count = CGFloat(visual.items.count)
+                let width = geometry.size.width
+                let inset = width / (2 * count)
+                Path { path in
+                    path.move(to: CGPoint(x: width / 2, y: 0))
+                    path.addLine(to: CGPoint(x: width / 2, y: 10))
+                    path.move(to: CGPoint(x: inset, y: 10))
+                    path.addLine(to: CGPoint(x: width - inset, y: 10))
+                    for index in visual.items.indices {
+                        let x = inset * CGFloat(2 * index + 1)
+                        path.move(to: CGPoint(x: x, y: 10))
+                        path.addLine(to: CGPoint(x: x, y: 20))
+                    }
+                }
+                .stroke(theme.accent.opacity(0.62), lineWidth: 1.5)
+            }
+            .frame(height: 20)
+            .accessibilityHidden(true)
+
+            HStack(alignment: .top, spacing: 0) {
+                ForEach(visual.items.indices, id: \.self) { index in
+                    let item = visual.items[index]
+                    VStack(spacing: 5) {
+                        Text(item.label)
+                            .font(.caption.weight(.semibold))
+                            .padding(6)
+                            .frame(maxWidth: .infinity)
+                            .background(theme.surface, in: .rect(cornerRadius: 6))
+                        Text(item.caption)
+                            .font(.caption)
+                            .foregroundStyle(theme.muted)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 3)
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        }
+        .multilineTextAlignment(.center)
+        .textSelection(.enabled)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Relationships to \(hub)")
+    }
+
+    private var sequence: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let actors = visual.sceneActors, let states = visual.items[step].states {
+                scene(actors: actors, states: states)
+                HStack(spacing: 6) {
+                    ForEach(visual.items.indices, id: \.self) { index in
+                        Button {
+                            playing = false
+                            move(to: index)
+                        } label: {
+                            Text("\(index + 1)")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .frame(minWidth: 20)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(index == step ? theme.accent : theme.muted)
+                        .accessibilityLabel("Step \(index + 1), \(visual.items[index].label)")
+                        .accessibilityAddTraits(index == step ? .isSelected : [])
+                    }
+                    Spacer(minLength: 0)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(visual.items.indices, id: \.self) { index in
+                        flowStop(index)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                if visual.sceneActors != nil {
+                    Text(visual.items[step].label).font(.callout.weight(.semibold))
+                } else if let transfer = visual.items[step].transfer, transfer.isValid {
+                    transferView(transfer)
+                }
+                Text(visual.items[step].caption)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(theme.surface, in: .rect(cornerRadius: 8))
+
+            HStack(spacing: 10) {
+                Button { playing = false; move(to: step - 1) } label: {
+                    Label("Previous step", systemImage: "chevron.left")
+                }
+                .disabled(step == 0)
+
+                Button {
+                    if !playing {
+                        if step == lastStep { move(to: 0) }
+                        else { transferRun += 1 }
+                    }
+                    playing.toggle()
+                } label: {
+                    if playing { Label("Pause", systemImage: "pause.fill") }
+                    else if step == lastStep { Label("Replay", systemImage: "arrow.counterclockwise") }
+                    else { Label("Play", systemImage: "play.fill") }
+                }
+
+                Button { playing = false; move(to: step + 1) } label: {
+                    Label("Next step", systemImage: "chevron.right")
+                }
+                .disabled(step == lastStep)
+
+                Spacer(minLength: 0)
+                Text("\(step + 1) / \(visual.items.count)")
+                    .monospacedDigit()
+                    .accessibilityLabel("Step \(step + 1) of \(visual.items.count)")
+            }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .foregroundStyle(theme.accent)
+            .font(.caption)
+        }
+    }
+
+    private func scene(actors: [String], states: [String]) -> some View {
+        let transfer = visual.items[step].transfer
+        let from = transfer.flatMap { actors.firstIndex(of: $0.from) }
+        let to = transfer.flatMap { actors.firstIndex(of: $0.to) }
+        return VStack(spacing: 8) {
+            GeometryReader { geometry in
+                let width = geometry.size.width
+                let height = geometry.size.height
+                let positions = [
+                    CGPoint(x: width * 0.25, y: height * (actors.count == 2 ? 0.5 : 0.25)),
+                    CGPoint(x: width * 0.75, y: height * (actors.count == 2 ? 0.5 : 0.25)),
+                    CGPoint(x: width * (actors.count == 3 ? 0.5 : 0.25), y: height * 0.75),
+                    CGPoint(x: width * 0.75, y: height * 0.75),
+                ]
+                let links = Array(Set(visual.items.compactMap { item -> [Int]? in
+                    guard let transfer = item.transfer,
+                          let source = actors.firstIndex(of: transfer.from),
+                          let target = actors.firstIndex(of: transfer.to), source != target
+                    else { return nil }
+                    return [source, target].sorted()
+                })).sorted { $0.lexicographicallyPrecedes($1) }
+
+                ZStack(alignment: .topLeading) {
+                    Path { path in
+                        for link in links {
+                            path.move(to: positions[link[0]])
+                            path.addLine(to: positions[link[1]])
+                        }
+                    }
+                    .stroke(theme.muted.opacity(0.38), style: StrokeStyle(lineWidth: 1.5, dash: [4, 4]))
+                    .accessibilityHidden(true)
+
+                    if let from, let to, from != to {
+                        let begin = positions[from]
+                        let end = positions[to]
+                        // Keep the packet visible between the node cards.
+                        let inset = min(0.36, 56 / max(1, hypot(end.x - begin.x, end.y - begin.y)))
+                        let progress = inset + (1 - 2 * inset) * transferProgress
+                        Path { path in
+                            path.move(to: begin)
+                            path.addLine(to: end)
+                        }
+                        .stroke(theme.accent, lineWidth: 2.5)
+                        .accessibilityHidden(true)
+
+                        Circle()
+                            .fill(theme.accent)
+                            .strokeBorder(theme.surface, lineWidth: 2)
+                            .frame(width: 13, height: 13)
+                            .position(x: begin.x + (end.x - begin.x) * progress,
+                                      y: begin.y + (end.y - begin.y) * progress)
+                            .accessibilityHidden(true)
+                    }
+
+                    ForEach(actors.indices, id: \.self) { index in
+                        let active = index == from || index == to
+                        VStack(spacing: 3) {
+                            Text(actors[index])
+                                .font(.caption.weight(.semibold))
+                            Text(states[index])
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(active ? theme.accent : theme.muted)
+                                .contentTransition(.opacity)
+                        }
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .frame(width: width * 0.37, height: 58)
+                        .background(theme.surface, in: .rect(cornerRadius: 10))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10)
+                                .strokeBorder(active ? theme.accent : theme.border, lineWidth: active ? 1.5 : 1)
+                        }
+                        .position(positions[index])
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+            }
+            .frame(height: actors.count == 2 ? 98 : 186)
+
+            if let transfer, from != nil, to != nil {
+                Label(transfer.label, systemImage: "arrow.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(theme.accent)
+                    .accessibilityLabel("\(transfer.label) moves from \(transfer.from) to \(transfer.to)")
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity)
+        .background(theme.surface.opacity(0.72), in: .rect(cornerRadius: 10))
+        .task(id: transferRun) { await animateTransfer() }
+    }
+
+    private func flowStop(_ index: Int) -> some View {
+        Button {
+            playing = false
+            move(to: index)
+        } label: {
+            HStack(spacing: 10) {
+                ZStack {
+                    VStack(spacing: 0) {
+                        Rectangle().fill(index == 0 ? Color.clear : trackColor(completed: index <= step))
+                        Rectangle().fill(index == lastStep ? Color.clear : trackColor(completed: index < step))
+                    }
+                    .frame(width: 2)
+
+                    Circle()
+                        .fill(theme.surface)
+                        .strokeBorder(trackColor(completed: index <= step), lineWidth: 1.5)
+                        .frame(width: 20, height: 20)
+
+                    if index == step {
+                        Circle()
+                            .fill(theme.accent)
+                            .frame(width: 20, height: 20)
+                            .matchedGeometryEffect(id: "Current step", in: flowPath)
+                    }
+
+                    Text("\(index + 1)")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(index == step ? theme.surface : theme.uiForeground)
+                }
+                .frame(width: 24)
+                .accessibilityHidden(true)
+
+                Text(visual.items[index].label)
+                    .font(.subheadline.weight(index == step ? .semibold : .regular))
+                    .foregroundStyle(index == step ? theme.uiForeground : theme.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 8)
+                    .background(theme.accent.opacity(index == step ? 0.10 : 0), in: .rect(cornerRadius: 6))
+            }
+            .frame(minHeight: 34)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Step \(index + 1), \(visual.items[index].label)")
+        .accessibilityAddTraits(index == step ? .isSelected : [])
+    }
+
+    private func trackColor(completed: Bool) -> Color {
+        completed ? theme.accent : theme.border
+    }
+
+    private func transferView(_ transfer: AIVisual.Transfer) -> some View {
+        VStack(spacing: 4) {
+            Text(transfer.label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(theme.accent)
+
+            GeometryReader { geometry in
+                ZStack(alignment: .leading) {
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .background(alignment: .leading) {
+                            Rectangle().frame(height: 1).padding(.trailing, 6)
+                        }
+                        .foregroundStyle(theme.accent.opacity(0.55))
+
+                    Circle()
+                        .fill(theme.accent)
+                        .frame(width: 8, height: 8)
+                        .offset(x: max(0, geometry.size.width - 12) * transferProgress)
+                }
+            }
+            .frame(height: 14)
+
+            HStack(alignment: .top, spacing: 14) {
+                Text(transfer.from).frame(maxWidth: .infinity, alignment: .leading)
+                Text(transfer.to).frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .font(.caption.weight(.medium))
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(transfer.label) moves from \(transfer.from) to \(transfer.to)")
+        .task(id: transferRun) { await animateTransfer() }
+    }
+
+    private func animateTransfer() async {
+        transferProgress = 0
+        guard transferRun > 0, !Task.isCancelled else { return }
+        if !reduceMotion {
+            do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+            guard !Task.isCancelled else { return }
+        }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.65)) {
+            transferProgress = 1
+        }
+    }
+
+    private func move(to index: Int) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.32)) {
+            step = min(lastStep, max(0, index))
+        }
+        transferRun += 1
     }
 }

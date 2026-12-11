@@ -199,18 +199,17 @@ struct ReaderScreen: View {
     }
 
     private var usesWorkspaceOverlay: Bool {
-        let remainingWidth = windowWidth - workspaceWidth - 2 * Self.navRailWidth
+        let readingWidth = max(400, reader.workspaceMinimumWidth + 2 * Self.navRailWidth)
         return model.isPreparingWorkspaceLayout
             || windowWidth < 900
-            || (reader.workspaceMinimumWidth > 0 && remainingWidth < reader.workspaceMinimumWidth)
+            || windowWidth - workspaceWidth < readingWidth
             || (model.workspace == .notes && isDrawingExpanded)
     }
 
     private var maximumWorkspaceWidth: CGFloat {
         let width = windowWidth > 0 ? windowWidth : 1200
-        // Keep room for the book, or a visible strip beside an overlay.
-        let readingWidth = max(400, reader.workspaceMinimumWidth + 2 * Self.navRailWidth)
-        return max(300, min(800, width - (windowWidth < 900 ? 56 : readingWidth)))
+        // A wider panel can overlay the page while keeping a strip of the book visible.
+        return max(300, min(800, width - 56))
     }
 
     private var workspaceWidth: CGFloat {

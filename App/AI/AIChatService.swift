@@ -49,6 +49,16 @@ struct AIChatService {
         var chapterTitle: String?
     }
 
+    func hasVisualAccess(config: AIModelConfig, accessToken: String) async throws -> Bool {
+        guard let route = requestURL(from: config.baseURL, visual: true) else { return false }
+        var request = URLRequest(url: route, timeoutInterval: 12)
+        request.setValue("Bearer " + accessToken, forHTTPHeaderField: "Authorization")
+        let (data, response) = try await session.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return false }
+        struct Access: Decodable { let available: Bool }
+        return try JSONDecoder().decode(Access.self, from: data).available
+    }
+
     func stream(
         config: AIModelConfig,
         accessToken: String,
@@ -56,7 +66,8 @@ struct AIChatService {
         context: Context,
         history: [ChatMessage],
         userText: String,
-        references: [ChatReference]
+        references: [ChatReference],
+        visual: Bool = false
     ) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -69,6 +80,7 @@ struct AIChatService {
                         history: history,
                         userText: userText,
                         references: references,
+                        visual: visual,
                         continuation: continuation
                     )
                     continuation.finish()
@@ -92,9 +104,10 @@ struct AIChatService {
         history: [ChatMessage],
         userText: String,
         references: [ChatReference],
+        visual: Bool,
         continuation: AsyncThrowingStream<String, Error>.Continuation
     ) async throws {
-        guard let url = chatCompletionsURL(from: config.baseURL) else {
+        guard let url = requestURL(from: config.baseURL, visual: visual) else {
             throw AIChatError.invalidURL(config.baseURL)
         }
 
@@ -199,8 +212,9 @@ struct AIChatService {
             lines.append("They are currently in the chapter “\(chapter)”.")
         }
         lines.append(contentsOf: [
-            "Use plain, simple language. Be concise and straightforward by default: give the shortest clear, complete answer, usually a few sentences or a brief list. Start with the answer and skip preambles, repetition, and unsolicited examples or extended explanations. Provide more detail, examples, or a different style or format when the user asks for them.",
-            "Answer using the quoted passages they attach as references, including any surrounding passage provided with a quote. When you rely on a passage, name the chapter if one was provided and include a short quoted phrase from the reference. If the attached text is insufficient, say what is missing rather than inventing book text from outside it."
+            "Lead with the answer in plain language. For a straightforward question, aim for 1–3 short sentences or up to 3 brief bullets. Skip throat-clearing, recap, and unsolicited examples. Use more space, examples, or a different format when the user asks or the question needs it.",
+            "Use Markdown sparingly. Fence code and preserve indentation.",
+            "Ground claims about the book in the supplied passages. When useful, cite the chapter or a short phrase inline once. If the available text cannot support an answer about the book, say so briefly."
         ])
         return lines.joined(separator: "\n")
     }
@@ -243,11 +257,11 @@ struct AIChatService {
         return parts.joined(separator: "\n")
     }
 
-    private func chatCompletionsURL(from base: String) -> URL? {
+    private func requestURL(from base: String, visual: Bool) -> URL? {
         var trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
         while trimmed.hasSuffix("/") { trimmed.removeLast() }
         guard !trimmed.isEmpty else { return nil }
-        return URL(string: trimmed + "/chat/completions")
+        return URL(string: trimmed + (visual ? "/visuals" : "/chat/completions"))
     }
 
     private func sseDelta(_ payload: String) -> String? {

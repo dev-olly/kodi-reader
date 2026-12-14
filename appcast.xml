@@ -6,6 +6,25 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Kodi Reader</title>
         <item>
+            <title>0.4.13</title>
+            <pubDate>Mon, 14 Dec 2026 22:28:18 +0100</pubDate>
+            <link>https://www.kodi-reader.app</link>
+            <sparkle:version>21</sparkle:version>
+            <sparkle:shortVersionString>0.4.13</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[# Kodi Reader 0.4.13
+
+- Resize the reader sidebar by dragging its left edge. Wider panels can overlay the book when space is tight.
+- Find sketch and audio recording controls at the bottom of a note. Delete highlight is now in the note options menu.
+- Ask AI answers display clearer headings, lists, tables, and code blocks, and you can still select text to add to a note.
+- The Claude visuals preview is available for approved accounts. Animated scenes show who sends each message and how participants change as you step through an explanation.
+
+Requires Apple Silicon and macOS 15 or later.
+]]></description>
+            <enclosure url="https://github.com/dev-olly/kodi-reader/releases/download/v0.4.13/KodiReader.dmg" length="22072107" type="application/octet-stream" sparkle:edSignature="lzlVcW1YEeXbdh1SRQvA0Ot6Z1jZy6tj38k9ZZQLfwl5nVqKj1msU3IUdCorMLdCKS8juMHf44SwUMrBPfbfBw=="/>
+        </item>
+        <item>
             <title>0.4.12</title>
             <pubDate>Thu, 12 Nov 2026 23:28:06 +0100</pubDate>
             <link>https://www.kodi-reader.app</link>
@@ -55,41 +74,9 @@ sync support.
 ]]></description>
             <enclosure url="https://github.com/dev-olly/kodi-reader/releases/download/v0.4.11/KodiReader.dmg" length="21691495" type="application/octet-stream" sparkle:edSignature="92wyzSRyA3VVMKmNRPQWonXWNwCkVCWE2gmuv1ENY0KFUeO1k1wIq8fhiSpV4q9NKHG8ZI8ynSWLfexBon4pBg=="/>
         </item>
-        <item>
-            <title>0.4.10</title>
-            <pubDate>Sun, 08 Nov 2026 00:09:21 +0100</pubDate>
-            <link>https://www.kodi-reader.app</link>
-            <sparkle:version>18</sparkle:version>
-            <sparkle:shortVersionString>0.4.10</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="markdown"><![CDATA[# Kodi Reader 0.4.10
-
-- Listen with a new audio player designed for Kodi, including chapter progress,
-  15-second skips, playback speed, narrator selection, and optional text following.
-  Narration continues into the next chapter.
-- Select a passage and choose **Listen from Here** to start listening at that
-  passage and continue through the book.
-- Follow footnotes, citations, and other EPUB references, then use **Back to
-  reading** to return to your original passage. Nested references return one step
-  at a time, even after changing the font, window size, or column layout.
-- Pause narration automatically when following a reference. Audio stays paused
-  during the detour and after returning, including when speech is still buffering,
-  until you press Play.
-- Keep spoken passages distinct with a subtle underline that works alongside
-  saved highlights and text selection. Avoid coloring ordinary text as links.
-- Keep page turns aligned when scrolling rapidly, and preserve your passage when
-  opening or closing the audio player.
-
-Requires Apple Silicon and macOS 15 or later. Includes iCloud and Google Drive
-sync support. Narration is available for English EPUBs and runs on your Mac after
-the optional voice files have downloaded.
-]]></description>
-            <enclosure url="https://github.com/dev-olly/kodi-reader/releases/download/v0.4.10/KodiReader.dmg" length="21687240" type="application/octet-stream" sparkle:edSignature="flqyH2tskP6B0ghq2EhAvtMHRuHoJinB2Ij7xaciF8dmrHlVIRiRA9TOa1AIU00wG05/6E4f6f59jv5gyc2FAw=="/>
-        </item>
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: DW2THbpMBDGPjkQLTvit0+Bga2TOfaOKYqLErpD1J8zKj+M3qZ7ObODMxZkez2dLeMVOQdY6x3iDG19F2TUVBA==
-length: 5524
+edSignature: SLMbH0YEC4pIrzKmoiK8DveSblR2/Ggmr54qWssm6e8RO5S9hnC/ONkwne6UB+OouRCzaTM9sjf/+tqFP+JwCg==
+length: 4869
 -->

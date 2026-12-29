@@ -6,6 +6,24 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Kodi Reader</title>
         <item>
+            <title>0.4.14</title>
+            <pubDate>Tue, 29 Dec 2026 18:50:24 +0100</pubDate>
+            <link>https://www.kodi-reader.app</link>
+            <sparkle:version>22</sparkle:version>
+            <sparkle:shortVersionString>0.4.14</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[# Kodi Reader 0.4.14
+
+- Pick up an English EPUB where you stopped with **Resume listening** or **⌥⌘L**. Listening progress and audio bookmarks sync across compatible versions of Kodi Reader, independently of your reading position.
+- Choose from four voices, jump between chapters, skip back 15 seconds or forward 30 seconds, and set a sleep timer.
+- Fixed a loading issue that could leave the player stuck on “Preparing your audio…” in EPUBs with XML chapters. These chapters now open with normal pagination and narration.
+
+Requires Apple Silicon and macOS 15 or later.
+]]></description>
+            <enclosure url="https://github.com/dev-olly/kodi-reader/releases/download/v0.4.14/KodiReader.dmg" length="22322274" type="application/octet-stream" sparkle:edSignature="f5UwfMsKko7nVMb0sEykdRlFHoIoaqV63Bk/RLha1bLzfypK5QWcbGtMePE2r1lmiEkSy4Of2opwyfonptiEDg=="/>
+        </item>
+        <item>
             <title>0.4.13</title>
             <pubDate>Mon, 14 Dec 2026 22:28:18 +0100</pubDate>
             <link>https://www.kodi-reader.app</link>
@@ -51,32 +69,9 @@ sync support.
 ]]></description>
             <enclosure url="https://github.com/dev-olly/kodi-reader/releases/download/v0.4.12/KodiReader.dmg" length="21937395" type="application/octet-stream" sparkle:edSignature="pAkeNN7Ns8K9CME3hn3dzEvu85R3p5Nr3+R9RcC7SwQLnHVG9WiLGorGVKTkL0dd6Fbjuf5WPGuXQloAvZf5CQ=="/>
         </item>
-        <item>
-            <title>0.4.11</title>
-            <pubDate>Sun, 08 Nov 2026 19:45:22 +0100</pubDate>
-            <link>https://www.kodi-reader.app</link>
-            <sparkle:version>19</sparkle:version>
-            <sparkle:shortVersionString>0.4.11</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="markdown"><![CDATA[# Kodi Reader 0.4.11
-
-- Improve Ask AI performance reporting with total response time, latency until
-  the first response text, and streaming duration.
-- Keep completed, failed, and stopped request timings separate, including when
-  switching or closing a book during a response.
-- Include these measurements in the existing optional usage analytics. Questions,
-  answers, book content, and account details remain excluded. Turn sharing off in
-  Settings → Privacy.
-
-Requires Apple Silicon and macOS 15 or later. Includes iCloud and Google Drive
-sync support.
-]]></description>
-            <enclosure url="https://github.com/dev-olly/kodi-reader/releases/download/v0.4.11/KodiReader.dmg" length="21691495" type="application/octet-stream" sparkle:edSignature="92wyzSRyA3VVMKmNRPQWonXWNwCkVCWE2gmuv1ENY0KFUeO1k1wIq8fhiSpV4q9NKHG8ZI8ynSWLfexBon4pBg=="/>
-        </item>
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: SLMbH0YEC4pIrzKmoiK8DveSblR2/Ggmr54qWssm6e8RO5S9hnC/ONkwne6UB+OouRCzaTM9sjf/+tqFP+JwCg==
-length: 4869
+edSignature: wsFLEAYzD3qqRAdf0mSawIfycBsXdnwEPTZyhBef8KMPn8eRCsawN/BCV71F8HusC/RP3o7RE1MlIGTB3z14Dw==
+length: 4887
 -->

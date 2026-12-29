@@ -33,6 +33,56 @@ public struct ReaderSurroundingPassage: Equatable, Sendable {
 public struct ReaderNarrationPassage: Codable, Equatable, Sendable {
     public let text: String
     public let locator: Locator
+    /// Normalized chapter UTF-16 interval shared with mobile, end exclusive.
+    public let offset: Int
+    public let endOffset: Int
+}
+
+/// The entire chapter stays seekable, even when listening starts partway through it.
+public struct ReaderNarrationChapter: Decodable, Equatable, Sendable {
+    public let passages: [ReaderNarrationPassage]
+    public let index: Int
+    public let language: String?
+
+    public func cursor(at index: Int, fraction: Double) -> ListeningCursor? {
+        guard passages.indices.contains(index), fraction.isFinite else { return nil }
+        let passage = passages[index]
+        return ListeningCursor(spineIndex: passage.locator.spineIndex, index: index, offset: passage.offset,
+                               endOffset: passage.endOffset, fraction: min(1, max(0, fraction)))
+    }
+
+    /// Mobile splits at page boundaries. Preserve an exact audio fraction when
+    /// possible, otherwise map the spoken point into the new passage interval.
+    public func target(for cursor: ListeningCursor) -> (index: Int, fraction: Double)? {
+        guard cursor.isValid, let first = passages.first, first.locator.spineIndex == cursor.spineIndex else { return nil }
+        let fraction = cursor.fraction ?? 0
+        guard let offset = cursor.offset else {
+            // Old Mac bookmarks store an exact DOM anchor. A chapter opened
+            // from that anchor splits the passage at this precise position.
+            if let start = cursor.start, let match = passages.firstIndex(where: { $0.locator.start == start }) {
+                return (match, fraction)
+            }
+            return (min(cursor.index, passages.count - 1), fraction)
+        }
+        func containing(_ point: Double) -> Int {
+            var low = 0, high = passages.count - 1
+            while low < high {
+                let middle = (low + high) / 2
+                if Double(passages[middle].endOffset) <= point { low = middle + 1 }
+                else { high = middle }
+            }
+            return low
+        }
+        let initial = containing(Double(offset))
+        if passages[initial].offset == offset, passages[initial].endOffset == cursor.endOffset {
+            return (initial, fraction)
+        }
+        let point = Double(offset) + Double((cursor.endOffset ?? offset) - offset) * fraction
+        let index = containing(point)
+        let passage = passages[index]
+        let relative = (point - Double(passage.offset)) / Double(max(1, passage.endOffset - passage.offset))
+        return (index, min(1, max(0, relative)))
+    }
 }
 
 /// Drives the web view: loads spine documents, moves between pages and
@@ -50,6 +100,7 @@ public final class ReaderController {
     /// Progress through the whole book, 0 to 1.
     public private(set) var progress: Double = 0
     public private(set) var isLoading: Bool = false
+    public private(set) var chapterLoadFailed = false
     public private(set) var selection: ReaderSelection?
     public private(set) var annotations: [Annotation] = []
     public private(set) var reminders: [ResearchReminder] = []
@@ -105,6 +156,8 @@ public final class ReaderController {
 
     @ObservationIgnored private var webView: WKWebView?
     @ObservationIgnored private var narrationLocator: Locator?
+    @ObservationIgnored private var narrationFraction = 0.0
+    @ObservationIgnored private var narrationFollows = false
     private struct ReferenceReturnPoint {
         let id = UUID()
         let locator: Locator
@@ -119,6 +172,8 @@ public final class ReaderController {
     @ObservationIgnored private var referenceNavigation: ReferenceNavigation?
     @ObservationIgnored private var referenceNavigationID = UUID()
     @ObservationIgnored private var documentID = UUID().uuidString
+    @ObservationIgnored private var chapterNavigation: WKNavigation?
+    @ObservationIgnored private var chapterTimeout: DispatchWorkItem?
     @ObservationIgnored private var pdfView: PDFView?
     @ObservationIgnored private var pdfObserverTokens: [NSObjectProtocol] = []
     @ObservationIgnored private var pdfHighlightAnnotations: [UUID: [PDFAnnotation]] = [:]
@@ -253,8 +308,15 @@ public final class ReaderController {
     }
 
     private func tearDownViews() {
+        chapterTimeout?.cancel()
+        chapterTimeout = nil
+        chapterNavigation = nil
+        isLoading = false
+        chapterLoadFailed = false
         dismissReferenceHistory()
         narrationLocator = nil
+        narrationFraction = 0
+        narrationFollows = false
         isReminderBadgeFocused = false
         cancelReadingMarkerPlacement()
         if let marker = pdfReadingMarkerAnnotation { marker.page?.removeAnnotation(marker) }
@@ -334,6 +396,12 @@ public final class ReaderController {
         loadSpineItem(index: target.spineIndex, position: target.start)
     }
 
+    public func retryChapter() {
+        guard chapterLoadFailed else { return }
+        loadSpineItem(index: spineIndex, position: pendingPosition,
+                      fragment: pendingFragment, goToEnd: pendingGoToEnd)
+    }
+
     private func loadSpineItem(
         index: Int,
         position: TextPosition? = nil,
@@ -350,7 +418,12 @@ public final class ReaderController {
         isReminderBadgeFocused = false
         evaluate("__reader.setReminders([])")
 
+        chapterTimeout?.cancel()
+        chapterLoadFailed = false
         isLoading = true
+        // A manual chapter jump (including a reference or its return) owns
+        // the viewport until the player explicitly requests following again.
+        narrationFollows = false
         errorMessage = nil
         documentID = UUID().uuidString
         spineIndex = index
@@ -360,7 +433,15 @@ public final class ReaderController {
         pendingGoToEnd = goToEnd
 
         let url = EPUBSchemeHandler.url(forArchivePath: order[index].path)
-        webView.load(URLRequest(url: url))
+        chapterNavigation = webView.load(URLRequest(url: url))
+        // A document can finish navigating without ever booting the reader.
+        // Only the matching chapter's ready message completes startup.
+        let timeout = DispatchWorkItem { [weak self, documentID] in
+            guard let self, self.documentID == documentID, self.isLoading else { return }
+            self.reportLoadFailure("This chapter took too long to open.")
+        }
+        chapterTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: timeout)
     }
 
     // MARK: - Navigation
@@ -600,64 +681,103 @@ public final class ReaderController {
     /// Read the loaded EPUB section from the viewport without changing reading progress.
     @MainActor
     public func narrationTextFromViewport() async -> String? {
-        guard book != nil, !isLoading, let webView else { return nil }
-        let chapter = spineIndex
-        let result = try? await webView.evaluateJavaScript("__reader.narrationText(\(chapter))")
-        guard !isLoading, spineIndex == chapter, self.webView === webView else { return nil }
-        return result as? String
+        await narrationPassages()?.map(\.text).joined(separator: "\n\n")
     }
 
     @MainActor
     public func narrationPassages(selection: ReaderSelection? = nil, from locator: Locator? = nil, fromChapterStart: Bool = false) async -> [ReaderNarrationPassage]? {
-        guard book != nil, !isLoading, let webView else { return nil }
-        let chapter = spineIndex
-        let start = (selection?.locator.start ?? locator?.start).map { json($0) } ?? "null"
-        let end = selection.flatMap { $0.locator.end }.map { json($0) } ?? "null"
-        let result = try? await webView.evaluateJavaScript(
-            "__reader.narrationPassages(\(chapter), \(start), \(end), \(fromChapterStart))"
-        )
-        guard !isLoading, spineIndex == chapter, self.webView === webView,
-              let string = result as? String else { return nil }
-        return try? JSONDecoder().decode([ReaderNarrationPassage].self, from: Data(string.utf8))
+        guard let chapter = await extractNarration(from: selection?.locator ?? locator,
+                                                   end: selection?.locator.end,
+                                                   fromChapterStart: fromChapterStart) else { return nil }
+        return Array(chapter.passages.dropFirst(chapter.index))
     }
 
-    /// Prepare following chapters without moving the displayed book or publishing its progress.
+    /// Start at the supplied anchor, the beginning of the chapter, or the first visible word.
+    @MainActor
+    public func narrationChapter(from locator: Locator? = nil, fromChapterStart: Bool = false) async -> ReaderNarrationChapter? {
+        await extractNarration(from: locator, end: nil, fromChapterStart: fromChapterStart)
+    }
+
+    @MainActor
+    private func extractNarration(from locator: Locator?, end: TextPosition?, fromChapterStart: Bool) async -> ReaderNarrationChapter? {
+        guard book != nil, let webView else { return nil }
+        let chapter = spineIndex
+        if let locator, locator.kind != .epub || locator.spineIndex != chapter { return nil }
+        let document = documentID
+        while isLoading && document == documentID && self.webView === webView {
+            do { try await Task.sleep(for: .milliseconds(25)) }
+            catch { return nil }
+        }
+        guard !Task.isCancelled, !chapterLoadFailed, !isLoading, document == documentID, self.webView === webView else { return nil }
+        let start = locator.map { json($0.start) } ?? "null"
+        let end = end.map { json($0) } ?? "null"
+        // The WebContent process can stop responding after the page is ready.
+        // End the wait on cancellation or timeout and discard late callbacks.
+        let (results, completion) = AsyncStream<String>.makeStream()
+        let timeout = DispatchWorkItem { completion.finish() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: timeout)
+        defer { timeout.cancel() }
+        evaluate("__reader.narrationChapter(\(chapter), \(start), \(end), \(fromChapterStart))") { result in
+            if let string = result as? String { completion.yield(string) }
+            completion.finish()
+        }
+        var iterator = results.makeAsyncIterator()
+        guard let string = await iterator.next(), !Task.isCancelled, !chapterLoadFailed,
+              !isLoading, document == documentID, self.webView === webView,
+              let value = try? JSONDecoder().decode(ReaderNarrationChapter.self, from: Data(string.utf8)),
+              value.index == 0 || value.passages.indices.contains(value.index) else { return nil }
+        return value
+    }
+
     @MainActor
     public static func narrationPassages(in book: EPUBBook, chapter: Int) async throws -> [ReaderNarrationPassage] {
+        try await narrationChapter(in: book, chapter: chapter).passages
+    }
+
+    /// Prepare a saved position or following chapter without moving the displayed book.
+    @MainActor
+    public static func narrationChapter(in book: EPUBBook, chapter: Int, from locator: Locator? = nil) async throws -> ReaderNarrationChapter {
+        try Task.checkCancellation()
+        guard book.publication.readingOrder.indices.contains(chapter) else { throw URLError(.badURL) }
         let source = ReaderController()
         defer { source.tearDown() }
         let view = source.makeWebView(for: book)
         view.frame = CGRect(x: 0, y: 0, width: 900, height: 700)
         source.updateViewport(width: 900, height: 700)
         source.start(at: Locator(spineIndex: chapter, start: TextPosition(elementPath: [], offset: 0)), annotations: [])
-        let deadline = Date().addingTimeInterval(15)
-        while source.isLoading && Date() < deadline {
-            try await Task.sleep(for: .milliseconds(25))
-        }
+        let result = await source.narrationChapter(from: locator, fromChapterStart: true)
         try Task.checkCancellation()
-        guard !source.isLoading, source.errorMessage == nil,
-              let passages = await source.narrationPassages(fromChapterStart: true) else {
+        guard let result, source.errorMessage == nil else {
             throw URLError(.cannotDecodeContentData)
         }
-        return passages
+        return result
     }
 
     public func showNarrationPassage(_ locator: Locator?, follow: Bool = false) {
+        if locator != narrationLocator { narrationFraction = 0 }
         narrationLocator = locator
         if let locator, follow, locator.spineIndex != spineIndex {
             go(to: locator)
-        } else {
-            pushNarrationRange(follow: follow)
         }
+        narrationFollows = follow
+        if !isLoading { pushNarrationRange() }
     }
 
-    private func pushNarrationRange(follow: Bool = false) {
+    /// Fraction of the current passage. Keep the latest position while WebKit changes chapters.
+    public func updateNarrationProgress(_ fraction: Double) {
+        guard fraction.isFinite, let narrationLocator else { return }
+        narrationFraction = min(1, max(0, fraction))
+        guard !isLoading, narrationLocator.spineIndex == spineIndex else { return }
+        evaluate("__reader.narrationProgress(\(narrationFraction))")
+    }
+
+    private func pushNarrationRange() {
         guard let locator = narrationLocator, locator.spineIndex == spineIndex,
               let data = try? JSONEncoder().encode(locator), let json = String(data: data, encoding: .utf8) else {
             evaluate("__reader.setNarrationRange(null, false)")
             return
         }
-        evaluate("__reader.setNarrationRange(\(json), \(follow))")
+        evaluate("__reader.setNarrationRange(\(json), \(narrationFollows), \(narrationFraction))")
     }
 
     /// A few paragraphs around `locator`, capped so prompts stay small.
@@ -1364,7 +1484,25 @@ public final class ReaderController {
 
     // MARK: - Message handling
 
+    fileprivate func navigationFinished(_ navigation: WKNavigation) {
+        guard isLoading, navigation === chapterNavigation else { return }
+        evaluate("typeof window.__reader?.start === 'function'") { [weak self] result in
+            guard let self, self.isLoading, navigation === self.chapterNavigation else { return }
+            if result as? Bool == false {
+                self.reportLoadFailure("The reader couldn’t start in this chapter.")
+            }
+        }
+    }
+
+    fileprivate func navigationFailed(_ navigation: WKNavigation?, error: Error) {
+        guard navigation === chapterNavigation else { return }
+        reportLoadFailure(error.localizedDescription)
+    }
+
     fileprivate func reportLoadFailure(_ message: String) {
+        chapterTimeout?.cancel()
+        chapterTimeout = nil
+        chapterLoadFailed = true
         switch referenceNavigation {
         case .following(let point), .rollback(let point): rememberReferenceOrigin(point)
         default: break
@@ -1380,9 +1518,9 @@ public final class ReaderController {
 
         switch type {
         case "domReady":
-            startRuntime()
+            if isLoading { startRuntime() }
         case "ready":
-            handleReady(body)
+            if isLoading { handleReady(body) }
         case "pageChanged":
             handlePageChanged(body)
         case "selection":
@@ -1410,7 +1548,8 @@ public final class ReaderController {
         case "error":
             let context = body["context"] as? String ?? "reader"
             let message = body["message"] as? String ?? "unknown error"
-            errorMessage = "\(context): \(message)"
+            if isLoading && context == "start" { reportLoadFailure(message) }
+            else { errorMessage = "\(context): \(message)" }
         default:
             break
         }
@@ -1429,6 +1568,8 @@ public final class ReaderController {
     }
 
     private func handleReady(_ body: [String: Any]) {
+        chapterTimeout?.cancel()
+        chapterTimeout = nil
         pageCount = body["pageCount"] as? Int ?? 1
 
         if pendingGoToEnd {
@@ -1802,7 +1943,15 @@ private final class NavigationProxy: NSObject, WKNavigationDelegate {
         didFailProvisionalNavigation navigation: WKNavigation!,
         withError error: Error
     ) {
-        controller?.reportLoadFailure(error.localizedDescription)
+        controller?.navigationFailed(navigation, error: error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        controller?.navigationFailed(navigation, error: error)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let navigation { controller?.navigationFinished(navigation) }
     }
 
     /// Almost always a missing sandbox entitlement or a memory kill. Without

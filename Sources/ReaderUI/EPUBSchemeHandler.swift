@@ -16,6 +16,7 @@ public final class EPUBSchemeHandler: NSObject, WKURLSchemeHandler {
     private static let readerHost = "reader"
 
     private let book: EPUBBook
+    private let chapterTypes: [String: String]
     private let queue = DispatchQueue(label: "epub-scheme-handler", qos: .userInitiated)
     /// Tasks WebKit has stopped; replying to one of these raises an exception.
     private var cancelledTasks = Set<ObjectIdentifier>()
@@ -23,6 +24,13 @@ public final class EPUBSchemeHandler: NSObject, WKURLSchemeHandler {
 
     public init(book: EPUBBook) {
         self.book = book
+        // EPUBs can name XHTML chapters .xml or omit a suffix entirely.
+        // Only spine documents opt into the reader runtime, never arbitrary XML.
+        chapterTypes = book.publication.spine.reduce(into: [:]) { types, item in
+            let type = item.mediaType.prefix { $0 != ";" }
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if EPUBPath.isHTMLDocument(mimeType: type) { types[item.path] = type }
+        }
     }
 
     /// URL for a resource path inside the archive.
@@ -98,7 +106,7 @@ public final class EPUBSchemeHandler: NSObject, WKURLSchemeHandler {
     private func loadBookResource(at path: String) -> Result<Response, Error> {
         do {
             let data = try book.data(at: path)
-            let mimeType = EPUBPath.mimeType(forPath: path)
+            let mimeType = chapterTypes[path] ?? EPUBPath.mimeType(forPath: path)
 
             guard EPUBPath.isHTMLDocument(mimeType: mimeType) else {
                 return .success(Response(data: data, mimeType: mimeType))

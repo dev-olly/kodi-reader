@@ -8,6 +8,18 @@ enum SyncMerge {
 
     static func resolve(local: SyncEntity, remote: SyncEntity, ancestor: SyncEntity?) throws -> [SyncEntity] {
         if local.body == remote.body, local.deleted == remote.deleted { return [newer(local, remote)] }
+        // Listening is a set of independently timestamped changes. A stale
+        // offline playhead can travel with a brand new bookmark, or vice versa.
+        if local.kind == .listening, !local.deleted, !remote.deleted {
+            let a = try local.value(ListeningState.self), b = try remote.value(ListeningState.self)
+            guard a.isValid, b.isValid else { throw SyncFailure.unsupportedSchema }
+            let merged = a.merged(with: b)
+            if merged == b { return [remote] }
+            if merged == a { return [local] }
+            var entity = newer(local, remote)
+            entity.body = try SyncCoding.encode(merged)
+            return [entity]
+        }
         if let ancestor {
             if local.body == ancestor.body, local.deleted == ancestor.deleted {
                 return [try preservingBookMetadata(remote, local: local, remote: remote)]

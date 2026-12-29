@@ -110,7 +110,7 @@ struct KodiSettingsView: View {
                     Text("Books and notes").tag(SyncMode.booksAndNotes)
                 }
                 .disabled(model.sync.provider == .off)
-                Text("Notes only includes highlights, notes, drawings, bookmarks, reading position, and book details. Locate the matching book on each Mac. Books and notes also transfers EPUBs, PDFs, and saved webpages on demand.")
+                Text("Both modes sync your reading and listening positions, bookmarks, highlights, notes, drawings, reminders and book details. With Notes only, import the same book on each device. Books and notes also transfers EPUBs, PDFs and saved webpages on demand.")
                     .font(.callout).foregroundStyle(.secondary)
                 Toggle("Sync Ask AI history", isOn: Binding(
                     get: { model.sync.preferences.syncAIHistory },

@@ -73,6 +73,80 @@ private final class TestTransport: SyncTransport {
 @MainActor
 final class LibrarySyncTests: XCTestCase {
     private var roots: [URL] = []
+    func testListeningConvergesAcrossDevicesDespiteOfflineEditsAndClears() async throws {
+        let cloud = TestCloud(), a = try store(), b = try store(), c = try store()
+        let book = try book(in: a, file: Data("a book".utf8))
+        let identity = try XCTUnwrap(book.cloudIdentity)
+        let one = ListeningCursor(spineIndex: 1, index: 2, offset: 40, endOffset: 90, fraction: 0.375)
+        let two = ListeningCursor(spineIndex: 1, index: 9, offset: 215, endOffset: 285, fraction: 0.7)
+        let initial = ListeningState(resume: .init(updatedAt: 11, cursor: one),
+                                     bookmarks: [.init(id: "pin", updatedAt: 10, cursor: one)])
+        try a.updateAndFlush(book.id) { $0.listening = initial; $0.progress = 0.75 }
+        let sa = LibrarySyncCoordinator(store: a, transport: TestTransport(cloud))
+        let sb = LibrarySyncCoordinator(store: b, transport: TestTransport(cloud))
+        let sc = LibrarySyncCoordinator(store: c, transport: TestTransport(cloud))
+        await sa.setPreferences(.init(mode: .booksAndNotes)); try await settle(sa)
+        await sb.setPreferences(.init(mode: .notesOnly)); try await settle(sb)
+        await sc.setPreferences(.init(mode: .booksAndNotes)); try await settle(sc)
+        let bID = try XCTUnwrap(b.record(cloudIdentity: identity)?.id)
+        XCTAssertEqual(b.record(for: bID)?.listening, initial)
+        XCTAssertEqual(c.record(cloudIdentity: identity)?.listening, initial)
+        // A second device listens further and removes a pin. The third has an
+        // earlier playhead but adds a different pin while offline.
+        try b.updateAndFlush(bID) {
+            $0.listening = .init(resume: .init(updatedAt: 30, cursor: two),
+                                 bookmarks: [.init(id: "pin", updatedAt: 31)])
+        }
+        try c.updateAndFlush(identity) {
+            $0.listening?.resume = .init(updatedAt: 25, cursor: one)
+            $0.listening?.bookmarks.append(.init(id: "second", updatedAt: 40, cursor: one))
+        }
+        try await run(sb); try await run(sc); try await run(sa); try await run(sb)
+        let expected = ListeningState(resume: .init(updatedAt: 30, cursor: two),
+            bookmarks: [.init(id: "second", updatedAt: 40, cursor: one), .init(id: "pin", updatedAt: 31)])
+        for store in [a, b, c] {
+            let record = try XCTUnwrap(store.record(cloudIdentity: identity))
+            XCTAssertEqual(record.listening, expected)
+            XCTAssertEqual(record.progress, 0.75)
+            XCTAssertTrue(record.bookmarks.isEmpty)
+        }
+        let wire = try XCTUnwrap(cloud.entities["listening:\(identity):state"])
+        XCTAssertEqual(try wire.value(ListeningState.self), expected)
+        XCTAssertEqual(CloudKitSyncTransport.zoneName(for: .listening), "KodiListeningV1")
+        XCTAssertTrue(CloudKitSyncTransport.metadataFetchScope(aiEnabled: false)
+            .contains(CKRecordZone.ID(zoneName: "KodiListeningV1")))
+        // A deliberate rewind beats a stale greater position. Completion has
+        // its own timestamp and a later bookmark never revives playback.
+        try a.updateAndFlush(book.id) { $0.listening?.resume = .init(updatedAt: 50, cursor: one) }
+        try await run(sa); try await run(sb)
+        XCTAssertEqual(b.record(for: bID)?.listening?.resume?.cursor, one)
+        try b.updateAndFlush(bID) { $0.listening?.resume = .init(updatedAt: 60) }
+        try await run(sb)
+        try c.updateAndFlush(identity) { $0.listening?.bookmarks.append(.init(id: "third", updatedAt: 70, cursor: two)) }
+        try await run(sc); try await run(sa)
+        XCTAssertEqual(a.record(for: book.id)?.listening?.resume, .init(updatedAt: 60))
+        XCTAssertEqual(a.record(for: book.id)?.listening?.bookmarks.first?.id, "third")
+        let count = cloud.revision
+        try await run(sa); try await run(sb); try await run(sc)
+        XCTAssertEqual(cloud.revision, count, "An unchanged cursor should not trigger writes")
+        try sa.deleteEverywhere(book); try await run(sa); try await run(sb)
+        XCTAssertEqual(cloud.entities[wire.id]?.deleted, true)
+        XCTAssertNil(b.record(cloudIdentity: identity))
+    }
+
+    func testListeningTieBreaksAndInvalidRanges() throws {
+        let low = ListeningCursor(spineIndex: 1, index: 8, offset: 114, endOffset: 208, fraction: 0.4)
+        let high = ListeningCursor(spineIndex: 1, index: 8, offset: 114, endOffset: 208, fraction: 0.8)
+        let a = ListeningState(resume: .init(updatedAt: 4, cursor: low), bookmarks: [.init(id: "a", updatedAt: 6)])
+        let b = ListeningState(resume: .init(updatedAt: 4, cursor: high), bookmarks: [.init(id: "a", updatedAt: 6, cursor: high)])
+        XCTAssertEqual(a.merged(with: b), b.merged(with: a))
+        XCTAssertEqual(a.merged(with: b).resume?.cursor, high)
+        XCTAssertNil(a.merged(with: b).bookmarks.first?.cursor)
+        XCTAssertFalse(ListeningCursor(spineIndex: 0, index: 2, offset: 5, endOffset: 3).isValid)
+        XCTAssertFalse(ListeningCursor(spineIndex: 0, index: 2, fraction: 1.1).isValid)
+        XCTAssertFalse(ListeningCursor(spineIndex: -1, index: 0).isValid)
+    }
+
     func testReminderUpgradeRecollectsPreviouslyCollectedBookDeletionOnce() async throws {
         let cloud = TestCloud(), local = try store()
         let deletion = SyncEntity(bookID: "deleted-book", kind: .book, key: "metadata",
@@ -902,6 +976,48 @@ final class LibrarySyncTests: XCTestCase {
         sa.checkpoint(); try await run(sa); try await run(sb)
         XCTAssertTrue(b.record(for: received.id)!.annotations.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: b.audioStore.recordingURL(bookID: received.id, annotationID: original.id, audioID: second.id).path))
+    }
+
+    func testMobileLibrarySyncFinishesWhenMediaDownloadIsUnavailable() async throws {
+        let cloud = TestCloud(), mac = try store(), phone = try store()
+        let recording = NoteAudio(title: "Recording", duration: 9, transcript: "A saved transcript.")
+        let sketch = NoteSketch(title: "Sketch")
+        var original = note(recording.markdown + "\n\n" + sketch.markdown)
+        original.audioRecordings = [recording]
+        original.sketches = [sketch]
+        let local = try book(in: mac, with: original, file: Data("book contents".utf8))
+        let source = mac.rootDirectory.appendingPathComponent("recording.m4a")
+        let audio = Data("audio sidecar".utf8)
+        let preview = Data("sketch preview".utf8)
+        try audio.write(to: source)
+        try mac.audioStore.saveRecording(from: source, bookID: local.id, annotationID: original.id, audioID: recording.id)
+        try mac.drawingStore.replaceSketch(scene: Data("sketch scene".utf8), preview: preview, bookID: local.id, annotationID: original.id, sketchID: sketch.id)
+        let publisher = LibrarySyncCoordinator(store: mac, transport: TestTransport(cloud))
+        await publisher.setPreferences(.init(mode: .booksAndNotes))
+        try await settle(publisher)
+
+        let transport = TestTransport(cloud)
+        transport.failDownloadAfter = 0
+        let receiver = LibrarySyncCoordinator(store: phone, transport: transport, downloadsNoteMediaDuringSync: false)
+        await receiver.setPreferences(.init(mode: .booksAndNotes))
+        try await settle(receiver)
+        let received = try XCTUnwrap(phone.record(cloudIdentity: local.cloudIdentity!))
+        XCTAssertNotNil(received.cloudFile)
+        XCTAssertEqual(received.annotations.first?.audioRecordings, [recording])
+        XCTAssertEqual(received.annotations.first?.sketches, [sketch])
+        XCTAssertEqual(transport.downloads, 0)
+        do {
+            try await receiver.downloadNoteMedia(book: received, annotationID: original.id)
+            XCTFail("Media download should report the network error")
+        } catch let error as CKError {
+            XCTAssertEqual(error.code, .networkFailure)
+        }
+        transport.failDownloadAfter = nil
+        try await receiver.downloadNoteMedia(book: received, annotationID: original.id)
+        XCTAssertEqual(try Data(contentsOf: phone.audioStore.recordingURL(bookID: received.id, annotationID: original.id, audioID: recording.id)), audio)
+        XCTAssertEqual(phone.drawingStore.loadPreview(bookID: received.id, annotationID: original.id, sketchID: sketch.id), preview)
+        try await run(receiver)
+        XCTAssertEqual(transport.uploads, 0)
     }
 
     func testAbsentAudioFileKeepsPublishedManifestWhenNoteIsEdited() async throws {

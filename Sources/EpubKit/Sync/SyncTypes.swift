@@ -2,6 +2,18 @@ import CryptoKit
 import Foundation
 import Observation
 
+// The desktop UI directly observes the coordinator. On mobile the Expo bridge
+// is the only observer, so library I/O, journal merges and CloudKit callbacks
+// can share a serial executor without occupying the main thread.
+#if KODI_MOBILE_CLOUD
+@globalActor
+public actor LibrarySyncActor {
+    public static let shared = LibrarySyncActor()
+}
+#else
+public typealias LibrarySyncActor = MainActor
+#endif
+
 public enum SyncProvider: String, Codable, CaseIterable, Identifiable, Sendable {
     case off, iCloud, googleDrive
     public var id: String { rawValue }
@@ -30,7 +42,7 @@ public struct SyncPreferences: Codable, Equatable, Sendable {
     }
 }
 
-@MainActor @Observable
+@LibrarySyncActor @Observable
 public final class SyncStatus {
     public enum Phase: String, Sendable {
         case off = "Off", synced = "Synced", syncing = "Syncing", offline = "Offline"
@@ -44,7 +56,7 @@ public final class SyncStatus {
     public init() {}
 }
 
-public enum SyncEntityKind: String, Codable, Sendable { case book, annotation, bookmark, position, chat, reminder }
+public enum SyncEntityKind: String, Codable, Sendable { case book, annotation, bookmark, position, chat, reminder, listening }
 
 /// Only portable data is encoded here. The local BookRecord is never uploaded.
 public struct SyncEntity: Codable, Equatable, Sendable {
@@ -115,6 +127,7 @@ struct SyncJournal: Codable {
     var collectedTombstones: Set<String>?
     /// New reminder storage needs existing whole-book deletions collected again.
     var reminderCleanupVersion: Int?
+    var listeningCleanupVersion: Int?
     var assetGenerations: [String: String]?
     var pendingRestorations: [String: String]?
     var requiresAcknowledgement = false
@@ -153,7 +166,7 @@ public enum SyncFailure: LocalizedError {
     }
 }
 
-@MainActor
+@LibrarySyncActor
 public protocol SyncTransport: AnyObject {
     var onEvent: ((SyncTransportEvent) async throws -> Void)? { get set }
     func accountID() async throws -> String

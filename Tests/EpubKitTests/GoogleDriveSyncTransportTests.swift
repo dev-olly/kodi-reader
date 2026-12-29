@@ -451,6 +451,37 @@ final class GoogleDriveSyncTransportTests: XCTestCase {
         XCTAssertEqual(uploaded.body, bytes)
     }
 
+    func testListeningUsesOneFilePerDeviceAndMergesOfflinePins() async throws {
+        DriveURLProtocol.files["marker"] = ("kodi-v1-marker", "marker", Data("1".utf8))
+        let a = transport(), b = transport()
+        for client in [a, b] {
+            client.onEvent = { _ in }
+            try await client.configure(aiEnabled: false, states: [:])
+            try await client.fetch()
+        }
+        func entity(_ name: String, _ t: Int64) throws -> SyncEntity {
+            let cursor = ListeningCursor(spineIndex: 1, index: 2, offset: 15, endOffset: 45, fraction: Double(t) / 10)
+            let state = ListeningState(resume: .init(updatedAt: t, cursor: cursor),
+                                       bookmarks: [.init(id: name, updatedAt: t, cursor: cursor)])
+            return SyncEntity(bookID: "sample", kind: .listening, key: "state",
+                              body: try SyncCoding.encode(state), deviceID: name)
+        }
+        try await a.send([entity("a", 1)], serverFields: [:])
+        try await a.send([entity("a", 4)], serverFields: [:])
+        try await b.send([entity("b", 3)], serverFields: [:])
+        XCTAssertEqual(DriveURLProtocol.files.values.filter { $0.name.hasPrefix("kodi-v1-listening-") }.count, 2)
+        let third = transport()
+        var received: [ListeningState] = []
+        third.onEvent = { event in
+            if case .received(let value, _) = event { received.append(try value.value(ListeningState.self)) }
+        }
+        try await third.configure(aiEnabled: false, states: [:])
+        try await third.fetch()
+        XCTAssertEqual(received.count, 1)
+        XCTAssertEqual(received.first?.resume?.cursor?.fraction, 0.4)
+        XCTAssertEqual(received.first?.bookmarks.map(\.id), ["a", "b"])
+    }
+
     func testReadingPositionUpdatesOneFilePerDevice() async throws {
         DriveURLProtocol.files["marker"] = ("kodi-v1-marker", "marker", Data("1".utf8))
         let drive = transport()

@@ -13,14 +13,22 @@ xcrun swiftc -module-cache-path "${TMPDIR:-/tmp}/kodi-note-module-cache" \
 # async state transitions run unchanged, with injected synthesis/output devices.
 cat > "$AUDIO_TEST_BUILD/FluidAudio.swift" <<'SWIFT'
 import Foundation
-public enum ParadeeVoice { case afHeart }
-public struct ParadeeManager {
+public enum ParadeeVoice: Sendable {
+    case afHeart, amPuck
+    public var isBritish: Bool { false }
+}
+public enum KokoroAneResourceDownloader {
+    public static func ensureEnglishLexicon(directory: URL, british: Bool) async -> URL? { nil }
+}
+public struct ParadeeManager: Sendable {
     public enum Version { case v12 }
     public enum Variant { case int8 }
-    public init(version: Version, variant: Variant, directory: URL) {}
+    public enum ComputeUnits { case cpuOnly }
+    public init(version: Version, variant: Variant, directory: URL, computeUnits: ComputeUnits) {}
     public var sampleRate: Int { 24_000 }
     public func initialize() async throws { fatalError("Test must inject model preparation") }
-    public func synthesize(text: String, voice: ParadeeVoice) async throws -> [Float] { fatalError("Test must inject synthesis") }
+    public func phonemes(for text: String, voice: ParadeeVoice) async throws -> String { fatalError("Test must inject synthesis") }
+    public func synthesize(phonemes: String, voice: ParadeeVoice) async throws -> [Float] { fatalError("Test must inject synthesis") }
 }
 SWIFT
 xcrun swiftc -emit-module -emit-library -module-name FluidAudio \
@@ -33,6 +41,7 @@ xcrun swiftc -module-cache-path "${TMPDIR:-/tmp}/kodi-note-module-cache" \
   -I "$AUDIO_TEST_BUILD" -L "$AUDIO_TEST_BUILD" -lFluidAudio \
   -Xlinker -rpath -Xlinker "$AUDIO_TEST_BUILD" \
   App/Analytics/AnalyticsEvent.swift App/Audio/AudioNoteController.swift \
+  Mobile/modules/kodi-narration/ios/{ParadeeSpeech,ParadeeRenderer,NarrationControls}.swift \
   App/Audio/ReadAloudController.swift Tests/AppTests/ReadAloudAnalyticsTests.swift \
   -o "$AUDIO_TEST_BUILD/read-aloud-tests"
 "$AUDIO_TEST_BUILD/read-aloud-tests"

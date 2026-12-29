@@ -9,6 +9,82 @@ import SwiftUI
         testImmediateWorkspacePresentation()
         testWorkspaceRacesAndSaveFailures()
         testPaletteClicks()
+        testListeningHistory()
+    }
+
+    private static func testListeningHistory() {
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let titles = ["One", "Part Two"]
+        let legacy = """
+            {"resume":{"locator":{"spineIndex":1,"start":{"elementPath":[1,3],"offset":12}},"label":"Part Two · Passage 5"},
+             "bookmarks":[{"locator":{"spineIndex":1,"start":{"elementPath":[1,3],"offset":12}},"label":"Part Two · Passage 5"}]}
+            """
+        defaults.set(Data(legacy.utf8), forKey: "listening.history.first")
+        assert(ListeningHistory.legacy(bookID: "other", chapters: 2, defaults: defaults) == nil)
+        assert(ListeningHistory.legacy(bookID: "first", chapters: 1, defaults: defaults) == nil)
+        let imported = ListeningHistory.legacy(bookID: "first", chapters: 2, defaults: defaults)!
+        assert(imported == ListeningHistory.legacy(bookID: "first", chapters: 2, defaults: defaults))
+        assert(imported.resume?.cursor?.index == 4 && imported.resume?.updatedAt == 0)
+        assert(imported.bookmarks.count == 1 && imported.bookmarks[0].cursor?.offset == nil)
+        let json = """
+            {"passages":[{"text":"Private excerpt","offset":120,"endOffset":135,
+             "locator":{"spineIndex":1,"start":{"elementPath":[1,3],"offset":12}}}],"index":0}
+            """
+        let chapter = try! JSONDecoder().decode(ReaderNarrationChapter.self, from: Data(json.utf8))
+        let initial = ListeningHistory(imported, chapters: titles)
+        assert(initial.resume?.label == "Part Two · Passage 5")
+        let normalized = imported.merged(with: initial.resolvingLegacy(in: chapter)!)
+        assert(normalized.bookmarks[0].id == imported.bookmarks[0].id)
+        assert(normalized.bookmarks[0].cursor?.offset == 120 && normalized.bookmarks[0].cursor?.endOffset == 135)
+        assert(normalized.bookmarks[0].cursor?.start == nil)
+        let encoded = try! JSONEncoder().encode(normalized)
+        assert(!String(decoding: encoded, as: UTF8.self).contains("Private excerpt"))
+        let remote = ListeningResume(updatedAt: 1000, cursor: ListeningCursor(spineIndex: 0, index: 1))
+        let merged = normalized.merged(with: ListeningState(resume: remote))
+        let history = ListeningHistory(merged, chapters: titles)
+        let deletion = history.toggle(in: chapter, index: 0, fraction: 0.5)
+        assert(deletion.count == 1 && deletion[0].id == imported.bookmarks[0].id && deletion[0].cursor == nil)
+        let removed = merged.merged(with: ListeningState(bookmarks: deletion)).merged(with: imported)
+        assert(removed.resume == remote && ListeningHistory(removed, chapters: titles).bookmarks.isEmpty)
+        let pins = ListeningHistory(removed, chapters: titles).toggle(in: chapter, index: 0, fraction: 0.25)
+        assert(pins.count == 1 && pins[0].id != deletion[0].id && pins[0].cursor?.fraction == 0.25)
+        let updated = removed.merged(with: ListeningState(bookmarks: pins))
+        assert(updated.resume == remote, "A bookmark on a paused device must preserve the remote cursor")
+        assert(ListeningHistory(updated, chapters: titles).bookmarks.first?.label == "Part Two · Passage 1")
+        let narrow = ListeningCursor(spineIndex: 1, index: 4, offset: 130, endOffset: 135, fraction: 0.5)
+        // A phone's clock may be ahead of the Mac's when a user removes a synced pin.
+        let extra = ListeningBookmark(id: "other-pin", updatedAt: ListeningHistory.now + 60_000, cursor: narrow)
+        let both = updated.merged(with: ListeningState(bookmarks: [extra]))
+        let nearest = ListeningHistory(both, chapters: titles).toggle(in: chapter, index: 0, fraction: 0.9)
+        assert(nearest.count == 1 && nearest[0].id == "other-pin" && nearest[0].cursor == nil)
+        assert(nearest[0].updatedAt > extra.updatedAt)
+        let oneLeft = both.merged(with: ListeningState(bookmarks: nearest))
+        assert(ListeningHistory(oneLeft, chapters: titles).bookmarks.map(\.id) == pins.map(\.id))
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("library.json")
+        let store = LibraryStore(fileURL: url)
+        defaults.set(Data(legacy.utf8), forKey: "listening.history.second")
+        defaults.set(Data(legacy.utf8), forKey: "listening.history.unknown")
+        var first = BookRecord(id: "first", title: "First", author: "")
+        first.position = .startOfBook()
+        first.listening = ListeningState(resume: remote)
+        store.upsert(first)
+        store.upsert(BookRecord(id: "second", title: "Second", author: ""))
+        ListeningHistory.migrate(in: store, defaults: defaults)
+        let reopened = LibraryStore(fileURL: url)
+        assert(reopened.record(for: "first")?.position == .startOfBook())
+        assert(reopened.record(for: "first")?.listening?.resume == remote)
+        assert(reopened.record(for: "first")?.listening?.bookmarks == imported.bookmarks)
+        assert(reopened.record(for: "second")?.listening == imported)
+        assert(ListeningHistory.legacy(bookID: "first", chapters: 2, defaults: defaults) == nil)
+        assert(ListeningHistory.legacy(bookID: "second", chapters: 2, defaults: defaults) == nil)
+        assert(ListeningHistory.legacy(bookID: "unknown", chapters: 2, defaults: defaults) == imported)
+        print("Listening history bulk migration, normalized ranges, independent remote resume and nearest pin deletion passed")
     }
 
     @MainActor private static func testImmediateWorkspacePresentation() {

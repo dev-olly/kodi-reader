@@ -9,6 +9,8 @@ import Observation
 @MainActor
 @Observable
 final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
+    enum SourceError: Error { case unsupportedLanguage }
+
     enum Phase: Equatable {
         case idle, preparing, playing, paused
         case failed(String)
@@ -16,15 +18,14 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
 
     struct Chapter {
         let passages: [String]
+        var index = 0
+        var fraction = 0.0
+        var title: String?
+        var chapter: String?
         var onLoad: @MainActor () -> Void = {}
     }
 
-    private static let model = ParadeeManager(
-        version: .v12,
-        variant: .int8,
-        directory: URL.cachesDirectory.appendingPathComponent("KodiReader/Paradee", isDirectory: true)
-    )
-    private static var modelPreparation: Task<Void, Error>?
+    private static let renderer = ParadeeRenderer()
 
     private(set) var phase: Phase = .idle
     private(set) var passageIndex = 0
@@ -32,30 +33,42 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
     private(set) var durations: [TimeInterval] = []
     private(set) var isFinished = false
     private(set) var hasEstimatedDuration = true
+    private(set) var sleepUntil: Date?
     var rate: Float = 1 {
-        didSet { player?.rate = rate }
+        didSet {
+            player?.rate = rate
+            if phase == .playing { controls?.update(rate: rate) }
+        }
     }
     var voice: ParadeeVoice = .afHeart {
         didSet {
             guard voice != oldValue, !texts.isEmpty else { return }
-            let offset = player?.currentTime ?? 0
-            let paused = phase != .playing && phase != .preparing
+            let fraction = passageProgress
+            prefetchTask?.cancel()
+            prefetchTask = nil
+            prefetchIndex = nil
             cache = [:]
             knownDurations = []
             durations = texts.map(Self.estimatedDuration)
+            duration = durations.reduce(0, +)
+            if isFinished { elapsed = duration }
             hasEstimatedDuration = true
-            playPassage(at: passageIndex, offset: offset, paused: paused)
+            guard isActive, !awaitingChapter else { return }
+            playPassage(at: passageIndex, fraction: fraction)
         }
     }
     var beforePlayback: (() -> Bool)?
     @ObservationIgnored var onAnalyticsEvent: ((AnalyticsEventName) -> Void)?
     @ObservationIgnored var onAnalyticsActivityChanged: ((AnalyticsFeatureActivity, Bool) -> Void)?
     @ObservationIgnored var onPassageChanged: ((Int?) -> Void)?
+    @ObservationIgnored var onProgress: ((Double) -> Void)?
+    @ObservationIgnored var onCheckpoint: ((_ index: Int, _ fraction: Double, _ immediate: Bool) -> Void)?
+    @ObservationIgnored var onFinished: (() -> Void)?
     @ObservationIgnored var loadNextChapter: (@MainActor () async throws -> Chapter?)?
 
     var isActive: Bool { phase == .preparing || phase == .playing || phase == .paused }
     var hasSession: Bool { !durations.isEmpty }
-    var duration: TimeInterval { durations.reduce(0, +) }
+    private(set) var duration: TimeInterval = 0
     var progress: Double { duration > 0 ? min(1, elapsed / duration) : 0 }
     var remaining: TimeInterval { max(0, duration - elapsed) / Double(rate) }
 
@@ -64,6 +77,13 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
         let duration: TimeInterval
     }
 
+    @ObservationIgnored private var nowPlaying: (title: String, chapter: String)?
+    @ObservationIgnored private var controls: NarrationControls?
+    @ObservationIgnored private var sleepTask: Task<Void, Never>?
+    @ObservationIgnored private var passageStart: TimeInterval = 0
+    @ObservationIgnored private var pendingFraction = 0.0
+    @ObservationIgnored private var nextCheckpoint: TimeInterval = 0
+    @ObservationIgnored private let uptime: () -> TimeInterval
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var progressTask: Task<Void, Never>?
     @ObservationIgnored private var prefetchTask: Task<AudioSegment, Error>?
@@ -84,15 +104,17 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var sleepObserver: (NotificationCenter, NSObjectProtocol)?
 
     init(
-        prepare: @escaping @MainActor () async throws -> Void = { try await ReadAloudController.prepareModel() },
-        synthesize: @escaping @MainActor (String, ParadeeVoice) async throws -> [Float] = { try await ReadAloudController.model.synthesize(text: $0, voice: $1) },
+        prepare: @escaping @MainActor () async throws -> Void = { try await ReadAloudController.renderer.prepare(for: .afHeart) },
+        synthesize: @escaping @MainActor (String, ParadeeVoice) async throws -> [Float] = { try await ReadAloudController.renderer.samples($0, voice: $1) },
         playerFactory: @escaping @MainActor (Data) throws -> AudioPlaybackDevice = { try AVAudioPlayer(data: $0) },
-        sampleRate: @escaping @MainActor () -> Int = { ReadAloudController.model.sampleRate }
+        sampleRate: @escaping @MainActor () -> Int = { ReadAloudController.renderer.sampleRate },
+        uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.prepare = prepare
         self.synthesize = synthesize
         self.makePlayer = playerFactory
         self.sampleRate = sampleRate
+        self.uptime = uptime
         super.init()
         let center = NSWorkspace.shared.notificationCenter
         let observer = center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
@@ -102,29 +124,77 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
     }
 
     deinit {
+        sleepTask?.cancel()
         if let (center, observer) = sleepObserver { center.removeObserver(observer) }
     }
 
     func start(text: @escaping @MainActor () async -> String?) {
-        start(passages: { Self.passages(in: await text() ?? "") })
+        start(chapter: { Chapter(passages: Self.passages(in: await text() ?? "")) })
     }
 
-    func start(passages: @escaping @MainActor () async -> [String]?) {
+    func start(chapter: @escaping @MainActor () async throws -> Chapter?) {
         guard beforePlayback?() != false else { return }
         stop()
         phase = .preparing
         task = Task { [weak self] in
-            guard !Task.isCancelled else { return }
-            let passages = await passages()
-            guard let self, !Task.isCancelled else { return }
-            guard let passages, !passages.isEmpty else {
-                fail("There’s no readable text here.")
-                return
+            do {
+                try Task.checkCancellation()
+                let result = try await chapter()
+                guard let self, !Task.isCancelled else { return }
+                guard let result, result.passages.indices.contains(result.index) else {
+                    fail("There’s no readable text here.")
+                    return
+                }
+                install(result)
+            } catch {
+                if !Task.isCancelled { self?.sourceFailed(error) }
             }
-            install(passages)
-            task = nil
-            playPassage(at: 0)
         }
+    }
+
+    func setSleepMinutes(_ minutes: Int) {
+        guard [0, 5, 10, 15, 30, 60].contains(minutes) else { return }
+        scheduleSleep(after: TimeInterval(minutes * 60))
+    }
+
+    func scheduleSleep(after interval: TimeInterval) {
+        sleepTask?.cancel()
+        sleepTask = nil
+        sleepUntil = nil
+        guard interval > 0, isActive else { return }
+        sleepUntil = Date().addingTimeInterval(interval)
+        sleepTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(interval)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            sleepUntil = nil
+            sleepTask = nil
+            pause()
+        }
+    }
+
+    func movePassage(_ delta: Int) {
+        let index = passageIndex + delta
+        guard texts.indices.contains(index), beforePlayback?() != false else { return }
+        playPassage(at: index, paused: phase == .paused)
+        saveCursor(immediate: true)
+    }
+
+    var passageProgress: Double {
+        guard let player, player.duration > 0 else { return pendingFraction }
+        return min(1, max(0, player.currentTime / player.duration))
+    }
+
+    /// Closing an already paused player must not replace a newer position
+    /// received from another device. Explicit seeks are saved even on pause.
+    func checkpoint() {
+        guard phase == .playing || (phase == .preparing && analyticsSessionStarted) else { return }
+        saveCursor(immediate: true)
+    }
+
+    private func saveCursor(immediate: Bool) {
+        guard texts.indices.contains(passageIndex) else { return }
+        nextCheckpoint = uptime() + 12
+        onCheckpoint?(passageIndex, passageProgress, immediate)
     }
 
     func pause() {
@@ -132,15 +202,18 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
         pauseRequested = true
         player?.pause()
         if player != nil { updateElapsed() }
+        checkpoint()
         progressTask?.cancel()
         setListeningAnalyticsActive(false)
         if analyticsSessionStarted { onAnalyticsEvent?(.ttsListeningPaused) }
         phase = .paused
+        controls?.update(rate: 0)
     }
 
     func resume() {
         guard phase == .paused, beforePlayback?() != false else { return }
         pauseRequested = false
+        nextCheckpoint = 0
         analyticsResumePending = analyticsSessionStarted
         if player != nil {
             beginPlayback()
@@ -155,7 +228,7 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
     func retry() {
         guard !texts.isEmpty else { return }
         if awaitingChapter { playNext() }
-        else { playPassage(at: passageIndex) }
+        else { playPassage(at: passageIndex, fraction: pendingFraction) }
     }
 
     func skip(by seconds: TimeInterval) {
@@ -163,7 +236,7 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
     }
 
     func seek(to time: TimeInterval) {
-        guard hasSession, beforePlayback?() != false else { return }
+        guard time.isFinite, hasSession, beforePlayback?() != false else { return }
         let target = min(max(0, time), max(0, duration - 0.01))
         var index = 0
         var start: TimeInterval = 0
@@ -176,27 +249,55 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
             updateElapsed()
         } else {
             let paused = phase == .paused
-            playPassage(at: index, offset: target - start, paused: paused)
+            playPassage(at: index, fraction: (target - start) / durations[index], paused: paused)
         }
+        saveCursor(immediate: true)
     }
 
     func stop() {
+        checkpoint()
         if analyticsSessionStarted { onAnalyticsEvent?(.ttsListeningStopped) }
         resetPlayback()
     }
 
-    private func install(_ passages: [String]) {
-        texts = passages
-        passageIndex = 0
-        elapsed = 0
-        durations = passages.map(Self.estimatedDuration)
+    private func install(_ chapter: Chapter) {
+        chapter.onLoad()
+        texts = chapter.passages
+        durations = texts.map(Self.estimatedDuration)
+        duration = durations.reduce(0, +)
         hasEstimatedDuration = true
         knownDurations = []
         cache = [:]
         isFinished = false
+        controls?.clear()
+        controls = nil
+        nowPlaying = nil
+        if let title = chapter.title, let section = chapter.chapter { nowPlaying = (title, section) }
+        task = nil
+        playPassage(at: chapter.index, fraction: chapter.fraction)
+    }
+
+    private func activateControls() {
+        guard let nowPlaying, controls == nil else { return }
+        let controls = NarrationControls(title: nowPlaying.title, chapter: nowPlaying.chapter) { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .pause, .interrupted: pause()
+            case .resume: resume()
+            case .toggle: phase == .paused ? resume() : pause()
+            case .previous: movePassage(-1)
+            case .next: movePassage(1)
+            case .reset: stop()
+            }
+        }
+        try? controls.activate()
+        self.controls = controls
     }
 
     private func resetPlayback(clearSession: Bool = true) {
+        setSleepMinutes(0)
+        controls?.clear()
+        controls = nil
         setListeningAnalyticsActive(false)
         analyticsSessionStarted = false
         analyticsResumePending = false
@@ -213,9 +314,13 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
         player = nil
         cache = [:]
         if clearSession {
+            pendingFraction = 0
+            nextCheckpoint = 0
             awaitingChapter = false
             texts = []
             durations = []
+            duration = 0
+            nowPlaying = nil
             knownDurations = []
             elapsed = 0
             passageIndex = 0
@@ -233,21 +338,18 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
         setListeningAnalyticsActive(false)
         guard loadNextChapter != nil else { finishSession(); return }
         awaitingChapter = true
-        phase = .preparing
+        phase = pauseRequested ? .paused : .preparing
         task = Task { [weak self] in
             do {
                 let chapter = try await self?.loadNextChapter?()
                 guard let self, !Task.isCancelled else { return }
                 if let chapter, !chapter.passages.isEmpty {
-                    chapter.onLoad()
-                    install(chapter.passages)
-                    task = nil
-                    playPassage(at: 0)
+                    install(chapter)
                 } else {
                     finishSession()
                 }
             } catch {
-                if !Task.isCancelled { self?.fail("Couldn’t open the next chapter. Try again.") }
+                if !Task.isCancelled { self?.sourceFailed(error) }
             }
         }
     }
@@ -258,9 +360,10 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
         resetPlayback(clearSession: false)
         elapsed = duration
         isFinished = true
+        onFinished?()
     }
 
-    private func playPassage(at index: Int, offset: TimeInterval = 0, paused: Bool? = nil) {
+    private func playPassage(at index: Int, fraction: Double = 0, paused: Bool? = nil) {
         guard texts.indices.contains(index) else { return }
         if let paused { pauseRequested = paused }
         awaitingChapter = false
@@ -271,7 +374,9 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
         player = nil
         setListeningAnalyticsActive(false)
         passageIndex = index
-        elapsed = durations.prefix(index).reduce(0, +) + offset
+        pendingFraction = fraction
+        passageStart = durations.prefix(index).reduce(0, +)
+        elapsed = passageStart + fraction * durations[index]
         isFinished = false
         phase = pauseRequested ? .paused : .preparing
         let upcoming = prefetchIndex == index ? prefetchTask : nil
@@ -300,59 +405,49 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
                     audio = try await upcoming.value
                 } else {
                     let samples = try await synthesize(text, voice)
-                    audio = AudioSegment(data: Self.wav(samples, sampleRate: sampleRate),
+                    audio = AudioSegment(data: try ParadeeRenderer.wav(samples, sampleRate: sampleRate),
                                          duration: Double(samples.count) / Double(sampleRate))
                 }
                 try Task.checkCancellation()
-                try self?.play(audio, at: index, offset: offset)
+                try self?.play(audio, at: index, fraction: fraction)
             } catch {
                 if !Task.isCancelled { self?.fail("Couldn’t play this passage. Try again.") }
             }
         }
     }
 
-    private static func prepareModel() async throws {
-        // Share the first download across sessions, even if the reader closes mid-download.
-        if modelPreparation == nil {
-            modelPreparation = Task {
-                do {
-                    try await model.initialize()
-                } catch {
-                    modelPreparation = nil
-                    throw error
-                }
-            }
-        }
-        try await modelPreparation?.value
-    }
-
-    private func play(_ audio: AudioSegment, at index: Int, offset: TimeInterval) throws {
-        guard beforePlayback?() != false else { stop(); return }
+    private func play(_ audio: AudioSegment, at index: Int, fraction: Double) throws {
+        guard pauseRequested || beforePlayback?() != false else { stop(); return }
         task = nil
         let player = try makePlayer(audio.data)
         player.enableRate = true
         player.rate = rate
-        player.currentTime = min(max(0, offset), max(0, player.duration - 0.01))
+        player.currentTime = min(max(0, fraction * player.duration), max(0, player.duration - 0.01))
         player.delegate = self
         self.player = player
+        duration += player.duration - durations[index]
         durations[index] = player.duration
         knownDurations.insert(index)
         hasEstimatedDuration = knownDurations.count < texts.count
         cache[index] = audio
         cache = cache.filter { abs($0.key - index) <= 2 }
-        updateElapsed()
         if pauseRequested {
             phase = .paused
         } else {
             beginPlayback()
         }
+        guard self.player != nil else { return }
         onPassageChanged?(index)
+        updateElapsed()
+        if phase == .playing, uptime() >= nextCheckpoint { saveCursor(immediate: false) }
         prefetch(after: index)
     }
 
     private func beginPlayback() {
         guard player?.play() == true else { fail("Couldn’t start audio playback."); return }
         phase = .playing
+        activateControls()
+        controls?.update(rate: rate)
         if !analyticsSessionStarted {
             analyticsSessionStarted = true
             onAnalyticsEvent?(.ttsListeningStarted)
@@ -364,8 +459,10 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
         progressTask?.cancel()
         progressTask = Task { [weak self] in
             while !Task.isCancelled, self != nil {
-                self?.updateElapsed()
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                guard let self, phase == .playing else { return }
+                updateElapsed()
+                if uptime() >= nextCheckpoint { saveCursor(immediate: false) }
             }
         }
     }
@@ -381,10 +478,11 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
         prefetchTask = Task { [weak self] in
             let samples = try await synthesize(text, voice)
             try Task.checkCancellation()
-            let audio = AudioSegment(data: Self.wav(samples, sampleRate: sampleRate),
+            let audio = AudioSegment(data: try ParadeeRenderer.wav(samples, sampleRate: sampleRate),
                                      duration: Double(samples.count) / Double(sampleRate))
             if let self, durations.indices.contains(next) {
                 cache[next] = audio
+                duration += audio.duration - durations[next]
                 durations[next] = audio.duration
                 knownDurations.insert(next)
                 hasEstimatedDuration = knownDurations.count < texts.count
@@ -394,7 +492,8 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
     }
 
     private func updateElapsed() {
-        elapsed = durations.prefix(passageIndex).reduce(0, +) + (player?.currentTime ?? 0)
+        elapsed = passageStart + (player?.currentTime ?? 0)
+        onProgress?(passageProgress)
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
@@ -411,11 +510,20 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
         guard let player, ObjectIdentifier(player) == identity else { return }
         setListeningAnalyticsActive(false)
         progressTask?.cancel()
+        pendingFraction = successfully ? 1 : passageProgress
         self.player = nil
         if !successfully {
             fail("Audio playback was interrupted.")
         } else if phase == .playing {
             playNext()
+        }
+    }
+
+    private func sourceFailed(_ error: Error) {
+        if case SourceError.unsupportedLanguage = error {
+            fail("Listening supports English text only.")
+        } else {
+            fail("Couldn’t open this chapter. Try again.")
         }
     }
 
@@ -470,33 +578,5 @@ final class ReadAloudController: NSObject, AVAudioPlayerDelegate {
                 passages.append(text)
             }
         }
-    }
-
-    /// Wrap Paradee's mono float samples for AVAudioPlayer's in-memory input.
-    private static func wav(_ samples: [Float], sampleRate: Int) -> Data {
-        let byteCount = UInt32(samples.count * 2)
-        var data = Data(capacity: 44 + Int(byteCount))
-        func append<T: FixedWidthInteger>(_ value: T) {
-            var littleEndian = value.littleEndian
-            withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
-        }
-        data.append(contentsOf: "RIFF".utf8)
-        append(36 + byteCount)
-        data.append(contentsOf: "WAVEfmt ".utf8)
-        append(UInt32(16))
-        append(UInt16(1)) // PCM
-        append(UInt16(1)) // Mono
-        append(UInt32(sampleRate))
-        append(UInt32(sampleRate * 2))
-        append(UInt16(2)) // Block alignment
-        append(UInt16(16)) // Bits per sample
-        data.append(contentsOf: "data".utf8)
-        append(byteCount)
-        let pcm = samples.map { sample -> Int16 in
-            guard sample.isFinite else { return 0 }
-            return Int16(min(1, max(-1, sample)) * Float(Int16.max)).littleEndian
-        }
-        pcm.withUnsafeBytes { data.append(contentsOf: $0) }
-        return data
     }
 }

@@ -38,8 +38,8 @@ configFiles:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "0.4.13"
-    CURRENT_PROJECT_VERSION: "21"
+    MARKETING_VERSION: "0.4.14"
+    CURRENT_PROJECT_VERSION: "22"
     DEAD_CODE_STRIPPING: YES
     ENABLE_HARDENED_RUNTIME: YES
     CODE_SIGN_STYLE: Automatic
@@ -77,6 +77,9 @@ targets:
       - path: App
         excludes:
           - Audio/Licenses
+      - path: Mobile/modules/kodi-narration/ios/ParadeeRenderer.swift
+      - path: Mobile/modules/kodi-narration/ios/ParadeeSpeech.swift
+      - path: Mobile/modules/kodi-narration/ios/NarrationControls.swift
       - path: App/Audio/Licenses
         type: folder
         buildPhase: resources

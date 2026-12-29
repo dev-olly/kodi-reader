@@ -141,6 +141,29 @@ import Foundation
         assert(seeking.phase == .paused && !seekPlayers[2].isPlaying)
         seeking.stop()
 
+        // A mid-chapter start leaves earlier passages accessible. Changing the
+        // narrator keeps the same fraction even when the new voice is slower.
+        var progress = 0.0
+        seeking.onProgress = { progress = $0 }
+        seeking.start(chapter: { .init(passages: ["First.", "Second.", "Third."], index: 1) })
+        await waitUntil { seeking.phase == .playing }
+        assert(seeking.passageIndex == 1 && seeking.elapsed == seeking.durations[0])
+        seeking.pause()
+        seeking.seek(to: seeking.elapsed + 5)
+        assert(progress == 0.25)
+        let oldCount = seekPlayers.count
+        seeking.voice = .amPuck
+        await waitUntil { seekPlayers.count > oldCount }
+        assert(progress == 0.25 && seeking.phase == .paused && !seekPlayers.last!.isPlaying)
+        seeking.movePassage(-1)
+        await waitUntil { seekPlayers.count > oldCount + 1 }
+        assert(seeking.passageIndex == 0 && seeking.phase == .paused)
+        seeking.setSleepMinutes(5)
+        assert(seeking.sleepUntil != nil)
+        seeking.stop()
+        assert(seeking.sleepUntil == nil)
+
+
         // Continuing chapters is one listening session with one completion.
         var chapterPlayers: [SilentPlaybackDevice] = []
         var chaptersLoaded = 0
@@ -163,6 +186,25 @@ import Foundation
         await waitUntil { continuing.phase == .idle }
         assert(continuing.isFinished && continuing.elapsed == continuing.duration)
         assert(chapterSpy.events == [.ttsListeningStarted, .ttsListeningCompleted])
+
+        // The timer can expire between chapters. Late audio must stay silent.
+        var pending: CheckedContinuation<ReadAloudController.Chapter?, Never>?
+        continuing.loadNextChapter = { await withCheckedContinuation { pending = $0 } }
+        continuing.start { "First chapter." }
+        await waitUntil { continuing.phase == .playing }
+        continuing.setSleepMinutes(5)
+        continuing.playbackFinished(identity: ObjectIdentifier(chapterPlayers.last!), successfully: true)
+        await waitUntil { pending != nil }
+        assert(continuing.sleepUntil != nil)
+        continuing.scheduleSleep(after: 0.01)
+        await waitUntil { continuing.phase == .paused && continuing.sleepUntil == nil }
+        let playerCount = chapterPlayers.count
+        pending!.resume(returning: .init(passages: ["Next chapter."]))
+        await waitUntil { chapterPlayers.count > playerCount }
+        assert(!chapterPlayers.last!.isPlaying && continuing.phase == .paused)
+        continuing.resume()
+        assert(chapterPlayers.last!.isPlaying)
+        continuing.stop()
 
         // A late chapter load cannot change the source after the user seeks back.
         var lateChapter: CheckedContinuation<ReadAloudController.Chapter?, Never>?
@@ -215,7 +257,108 @@ import Foundation
         assert(buffered.passageIndex == 0 && bufferedPlayer?.isPlaying == true)
         buffered.stop()
         buffered.onPassageChanged = nil
+        await testChapterExtractionRetry()
+        await testListeningCheckpoints()
         print("Read aloud analytics: actual output start, pause/resume, preparation/gap exclusion, passage completion, stale callbacks, cancellation, sleep, failure and explicit stop passed; no model or speakers were opened")
+    }
+
+    @MainActor private static func testChapterExtractionRetry() async {
+        var devices: [SilentPlaybackDevice] = []
+        var spoken: [String] = []
+        let player = ReadAloudController(prepare: {}, synthesize: { text, _ in
+            spoken.append(text)
+            return [0]
+        }, playerFactory: { _ in
+            let device = SilentPlaybackDevice()
+            devices.append(device)
+            return device
+        }, sampleRate: { 1 })
+        let spy = ListeningAnalyticsSpy(player)
+        var attempts = 0
+        let requestedSource: @MainActor () async throws -> ReadAloudController.Chapter? = {
+            attempts += 1
+            if attempts == 1 { throw URLError(.cannotDecodeContentData) }
+            return .init(passages: ["Earlier.", "Saved place."], index: 1, fraction: 0.375)
+        }
+
+        // ReaderScreen reopens the requested source if extraction failed before
+        // installation, even when it replaced a previously playing chapter.
+        player.start { "Previous chapter." }
+        await waitUntil { player.phase == .playing }
+        player.start(chapter: requestedSource)
+        await waitUntil { if case .failed = player.phase { return true }; return false }
+        assert(!player.hasSession && !player.isActive && !player.isFinished)
+        assert(spy.events.last == .ttsListeningFailed && !devices[0].isPlaying)
+        player.start(chapter: requestedSource)
+        await waitUntil { player.phase == .playing }
+        assert(attempts == 2 && spoken == ["Previous chapter.", "Saved place."])
+        assert(player.passageIndex == 1 && devices.last?.timeAtStart == 0.375)
+
+        // On automatic advance ReaderScreen instead calls retry() because the
+        // last chapter remains seekable. Retry must load the following chapter.
+        var advances = 0
+        player.loadNextChapter = {
+            advances += 1
+            if advances == 1 { throw URLError(.timedOut) }
+            return .init(passages: ["Following chapter."])
+        }
+        player.playbackFinished(identity: ObjectIdentifier(devices.last!), successfully: true)
+        await waitUntil { if case .failed = player.phase { return true }; return false }
+        assert(player.hasSession && !player.isFinished && !player.isActive)
+        assert(!spy.events.contains(.ttsListeningCompleted))
+        player.retry()
+        await waitUntil { player.phase == .playing }
+        assert(advances == 2 && spoken == ["Previous chapter.", "Saved place.", "Following chapter."])
+        assert(player.passageIndex == 0 && devices.count == 3)
+        player.stop()
+    }
+
+    @MainActor private static func testListeningCheckpoints() async {
+        var now: TimeInterval = 100
+        var saves: [(index: Int, fraction: Double, immediate: Bool)] = []
+        var devices: [SilentPlaybackDevice] = []
+        let player = ReadAloudController(prepare: {}, synthesize: { _, _ in Array(repeating: 0, count: 40) },
+                                         playerFactory: { _ in
+            let device = SilentPlaybackDevice()
+            device.duration = 40
+            devices.append(device)
+            return device
+        }, sampleRate: { 1 }, uptime: { now })
+        player.onCheckpoint = { saves.append(($0, $1, $2)) }
+        player.start(chapter: { .init(passages: ["First.", "Second."], index: 1, fraction: 0.25) })
+        await waitUntil { player.phase == .playing }
+        let device = devices[0]
+        assert(device.timeAtStart == 10, "Never play the beginning before restoring the saved fraction")
+        assert(saves.count == 1 && saves[0].index == 1 && saves[0].fraction == 0.25)
+        now += 7
+        device.currentTime = 17
+        await waitUntil { player.elapsed == player.durations[0] + 17 }
+        assert(saves.count == 1, "UI progress ticks must not continuously rewrite the library")
+        now += 5
+        device.currentTime = 22
+        await waitUntil { saves.count == 2 }
+        assert(saves[1].fraction == 0.55 && !saves[1].immediate)
+        device.currentTime = 25
+        player.pause()
+        assert(saves.count == 3 && saves[2].fraction == 0.625 && saves[2].immediate)
+        player.checkpoint()
+        player.stop()
+        assert(saves.count == 3, "Closing a paused player must not replace a newer remote resume")
+
+        player.start(chapter: { .init(passages: ["One.", "Two."]) })
+        await waitUntil { player.phase == .playing }
+        player.pause()
+        player.seek(to: 10)
+        assert(saves.last?.fraction == 0.25 && saves.last?.immediate == true)
+        player.movePassage(1)
+        assert(saves.last?.index == 1 && saves.last?.fraction == 0 && saves.last?.immediate == true)
+        let count = saves.count
+        await waitUntil { devices.count == 3 }
+        assert(saves.count == count && !devices[2].isPlaying)
+        player.resume()
+        devices[2].currentTime = 12
+        player.stop()
+        assert(saves.last?.fraction == 0.3 && saves.last?.immediate == true)
     }
 
     @MainActor private static func waitUntil(_ condition: () -> Bool) async {
@@ -235,8 +378,9 @@ private final class SilentPlaybackDevice: AudioPlaybackDevice {
     var enableRate = false
     var rate: Float = 1
     var canPlay = true
+    var timeAtStart: TimeInterval?
     func prepareToPlay() -> Bool { true }
-    func play() -> Bool { isPlaying = canPlay; return canPlay }
+    func play() -> Bool { timeAtStart = currentTime; isPlaying = canPlay; return canPlay }
     func pause() { isPlaying = false }
     func stop() { isPlaying = false }
 }

@@ -9,6 +9,6 @@ xcrun swiftc -module-cache-path "${TMPDIR:-/tmp}/kodi-note-module-cache" \
   "$KODI_CORE_BUILD"/EpubKit.build/*.swift.o \
   "$KODI_CORE_BUILD"/ReaderUI.build/*.swift.o \
   "$KODI_CORE_BUILD"/ZIPFoundation.build/*.swift.o \
-  App/HighlightPalette.swift App/ReaderWorkspacePresentation.swift \
+  App/HighlightPalette.swift App/ReaderWorkspacePresentation.swift App/Audio/ListeningHistory.swift \
   Tests/AppTests/ReaderInteractionTests.swift -o "$KODI_INTERACTION_BUILD/reader-interaction-tests"
 "$KODI_INTERACTION_BUILD/reader-interaction-tests"

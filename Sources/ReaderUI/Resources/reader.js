@@ -423,6 +423,10 @@
         // still configure this width. Keep the workspace until that burst
         // settles so a later configure follows any deliberate page turn.
         if (workspaceClosing) scheduleWorkspaceRelease();
+      } else if (narrationCue && narrationCue.follow) {
+        narrationCue.fits = false;
+        followNarration();
+        notifyPageChanged();
       } else if (restore) {
         goToPosition(restore, false);
       } else {
@@ -1698,133 +1702,293 @@
     return nodes;
   }
 
-  function narrationPassages(spineIndex, selectedStart, selectedEnd, fromChapterStart) {
-    if (!state.ready || spineIndex !== state.spineIndex) return null;
-    var position = selectedStart || (fromChapterStart ? null : currentPosition());
-    var start = position && nodeAtPath(position.elementPath);
-    var end = selectedEnd && nodeAtPath(selectedEnd.elementPath);
-    var boundary = null;
-    var endBoundary = null;
-    var offset = 0;
-    if (start) {
-      var isText = start.nodeType === Node.TEXT_NODE;
-      offset = clamp(position.offset, 0, isText ? start.length : start.childNodes.length);
-      // The viewport caret can land just inside the first visible word.
-      if (!selectedStart && isText && /^[\p{L}\p{N}\p{M}]/u.test(start.data.slice(offset))) {
-        var prefix = start.data.slice(0, offset).match(/[\p{L}\p{N}\p{M}]+$/u);
-        if (prefix) offset -= prefix[0].length;
-      }
-      boundary = document.createRange();
-      boundary.setStart(start, offset);
-      boundary.collapse(true);
-    }
-    if (end) {
-      endBoundary = document.createRange();
-      endBoundary.setStart(end, clamp(selectedEnd.offset, 0,
-        end.nodeType === Node.TEXT_NODE ? end.length : end.childNodes.length));
-      endBoundary.collapse(true);
-    }
+  // -------------------------------------------------------------- narration
 
-    var blocks = [];
-    var text = "";
-    var map = [];
-    var parent = null;
+  function clauseEnd(text, start, end) {
+    if (end - start <= 350) return end;
+    var limit = start + 350;
+    var best = 0;
+    // Prefer a proper pause while leaving enough speech on either side.
+    var prefix = text.slice(start, Math.min(limit, end - 45));
+    var pauses = /[,;:]\s|—|–\s/g;
+    for (var match; (match = pauses.exec(prefix)); ) {
+      if (match.index >= 100) best = start + match.index + 1;
+    }
+    if (best) return best;
+    var space = text.lastIndexOf(" ", Math.min(limit, end - 45));
+    if (space > start) return space;
+    return /[\uDC00-\uDFFF]/.test(text[limit]) ? limit - 1 : limit;
+  }
+
+  function narrationReference(element) {
+    var link = element.closest("a");
+    var superscript = element.closest("sup");
+    var marker = link || superscript;
+    if (!marker) return false;
+    var label = marker.textContent.trim();
+    // XHTML uses namespaced attributes and converted HTML uses plain names.
+    var type = marker.getAttribute("epub:type") ||
+      marker.getAttributeNS("http://www.idpf.org/2007/ops", "type") || "";
+    return marker.getAttribute("role") === "doc-noteref" || /(^|\s)noteref(\s|$)/.test(type) ||
+      /^\[\s*\d+(?:\s*[,–-]\s*\d+)*\s*\]$/.test(label) ||
+      (!!link && !!superscript && /^\d+$/.test(label));
+  }
+
+  // Keep the mapping only for the block being examined. The native player
+  // stores durable locators, so the same cue works after resizing, reopening
+  // the book or preparing a chapter in a separate, offscreen WebKit view.
+  function walkNarration(range, visit) {
+    var text = "", map = [], parent = null, source = 0, previous = "";
     var excluded = new WeakMap();
     function isExcluded(el) {
       if (!el) return false;
       if (excluded.has(el)) return excluded.get(el);
-      // EPUB chapters served as XHTML preserve the original tag case.
       var tag = el.localName.toUpperCase();
-      var result = SKIP_CONTEXT_TAGS[tag] || /^(NAV|IFRAME|OBJECT|BUTTON|SELECT|TEXTAREA)$/.test(tag) ||
+      var result = el.id === LAYER_ID || SKIP_CONTEXT_TAGS[tag] ||
+        /^(NAV|IFRAME|OBJECT|BUTTON|SELECT|TEXTAREA|AUDIO|VIDEO)$/.test(tag) ||
+        el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true" ||
         el.getAttribute("role") === "navigation" || getComputedStyle(el).display === "none" ||
         isExcluded(el.parentElement);
       excluded.set(el, result);
       return result;
     }
 
-    function appendBlock() {
-      var trimmedEnd = text.trimEnd().length;
-      var cursor = 0;
-      while (cursor < trimmedEnd) {
-        while (cursor < trimmedEnd && /\s/.test(text[cursor])) cursor++;
-        if (cursor >= trimmedEnd) break;
-        var limit = Math.min(trimmedEnd, cursor + 400);
-        var cut = limit;
-        if (limit < trimmedEnd) {
-          var prefix = text.slice(cursor, limit);
-          var sentences = /[.!?…]["'”’)]*\s+/g;
-          var match;
-          while ((match = sentences.exec(prefix))) cut = cursor + match.index + match[0].length;
-          if (cut === limit) {
-            var space = prefix.lastIndexOf(" ");
-            if (space > 0) cut = cursor + space;
-          }
-          // Keep UTF-16 surrogate pairs together at a forced word split.
-          if (/[\uDC00-\uDFFF]/.test(text[cut])) cut--;
-        }
-        var contentEnd = cut;
-        while (contentEnd > cursor && /\s/.test(text[contentEnd - 1])) contentEnd--;
-        var first = map[cursor], last = map[contentEnd - 1];
-        if (first && last && /[\p{L}\p{N}]/u.test(text.slice(cursor, contentEnd))) {
-          var spoken = text.slice(cursor, contentEnd);
-          blocks.push({ text: spoken, locator: {
-            spineIndex: spineIndex,
-            start: { elementPath: pathOfNode(first.node), offset: first.offset },
-            end: { elementPath: pathOfNode(last.node), offset: last.offset + 1 },
-            text: spoken
-          }});
-        }
-        cursor = cut;
+    // Source offsets are UTF-16 indices in the same normalized text as on
+    // mobile. Reference numbers count toward offsets, but are never spoken.
+    function add(character, node, offset, reference) {
+      if (character === "\u00ad") return;
+      if (/\s/.test(character)) {
+        if (!previous || previous === " ") return;
+        character = " ";
       }
-      text = "";
+      previous = character;
+      if (!reference && (character !== " " || (text && !text.endsWith(" ")))) {
+        text += character;
+        map.push({ node: node, offset: offset, source: source });
+      }
+      source++;
+    }
+
+    function flush() {
+      if (text) visit(text, map);
+      text = previous = "";
       map = [];
     }
 
-    collectReadableNodes().forEach(function (node) {
-      if (boundary && boundary.comparePoint(node, node.length) < 0) return;
-      if (endBoundary && endBoundary.comparePoint(node, 0) > 0) return;
+    var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    if (range) walker.currentNode = range.startContainer;
+    var node = walker.currentNode;
+    do {
+      if (node.nodeType !== Node.TEXT_NODE) continue;
+      if (range && range.comparePoint(node, 0) > 0) break;
+      if (range && range.comparePoint(node, node.length) < 0) continue;
       var element = node.parentElement;
-      if (isExcluded(element) || getComputedStyle(element).visibility !== "visible") return;
+      if (isExcluded(element) || getComputedStyle(element).visibility !== "visible") continue;
       var block = blockParent(node);
       if (parent !== block) {
-        appendBlock();
+        flush();
         parent = block;
       }
-      if (node.previousSibling && node.previousSibling.localName === "br" && text && !text.endsWith(" ")) {
-        text += " ";
-        map.push({ node: node, offset: 0 });
-      }
-      var begin = node === start ? offset : 0;
-      var finish = node === end ? selectedEnd.offset : node.length;
-      for (var i = begin; i < finish; i++) {
-        var character = node.data[i];
-        if (character === "\u00ad") continue;
-        if (/\s/.test(character)) {
-          if (!text || text.endsWith(" ")) continue;
-          character = " ";
-        }
-        text += character;
-        map.push({ node: node, offset: i });
-      }
-    });
-    appendBlock();
-    return blocks;
+      var reference = narrationReference(element);
+      if (node.previousSibling && node.previousSibling.localName === "br") add(" ", node, 0, false);
+      var begin = range && node === range.startContainer ? range.startOffset : 0;
+      var end = range && node === range.endContainer ? range.endOffset : node.length;
+      for (var i = begin; i < end; i++) add(node.data[i], node, i, reference);
+    } while ((node = walker.nextNode()));
+    flush();
   }
 
-  function setNarrationRange(locator, follow) {
-    if (!window.CSS || !CSS.highlights) return;
-    var highlight = CSS.highlights.get("kodi-narration");
-    if (!highlight) {
-      highlight = new Highlight();
-      CSS.highlights.set("kodi-narration", highlight);
+  function narrationChapter(spineIndex, selectedStart, selectedEnd, fromChapterStart) {
+    if (!state.ready || spineIndex !== state.spineIndex) return null;
+    var endBoundary = selectedEnd && rangeFromPosition(selectedEnd);
+    if (selectedEnd && !endBoundary) return null;
+    // Opening the player can reflow the book before the request reaches us.
+    var position = selectedStart || (fromChapterStart ? null :
+      pinnedRestoreOnce || pendingRestore || currentPosition());
+    var boundary = position && rangeFromPosition(position);
+    if (selectedStart && !boundary) return null;
+    var passages = [], index = 0;
+    var sentences = new Intl.Segmenter("en", { granularity: "sentence" });
+
+    function append(text, map, base) {
+      for (var part of sentences.segment(text)) {
+        var cursor = part.index;
+        var end = cursor + part.segment.trimEnd().length;
+        while (cursor < end) {
+          if (text[cursor] === " ") { cursor++; continue; }
+          var cut = clauseEnd(text, cursor, end);
+          var phrase = text.slice(cursor, cut);
+          if (/[\p{L}\p{N}]/u.test(phrase)) {
+            var first = map[base + cursor], last = map[base + cut - 1];
+            passages.push({ text: phrase, offset: first.source, endOffset: last.source + 1, locator: {
+              spineIndex: spineIndex,
+              start: { elementPath: pathOfNode(first.node), offset: first.offset },
+              end: { elementPath: pathOfNode(last.node), offset: last.offset + 1 },
+              text: phrase
+            }});
+          }
+          cursor = cut;
+        }
+      }
     }
-    // Reuse the registered Highlight so WebKit invalidates the previous painted range.
-    highlight.clear();
+
+    function splitAt(position, map) {
+      var low = 0, high = map.length;
+      while (low < high) {
+        var mid = (low + high) >> 1;
+        if (position.comparePoint(map[mid].node, map[mid].offset + 1) <= 0) low = mid + 1;
+        else high = mid;
+      }
+      return low;
+    }
+
+    walkNarration(null, function (text, map) {
+      if (endBoundary) {
+        var first = splitAt(boundary, map), end = splitAt(endBoundary, map);
+        if (first < end) append(text.slice(first, end), map, first);
+        return;
+      }
+      var at = 0;
+      if (boundary) {
+        // Split once at the requested start. This also makes the words before
+        // a selection available when the listener scrubs backwards.
+        var last = map[map.length - 1];
+        if (boundary.comparePoint(last.node, last.offset + 1) <= 0) {
+          append(text, map, 0);
+          return;
+        }
+        at = splitAt(boundary, map);
+        // A viewport caret can land inside the leading word. Rewind to
+        // its first character unless WebKit hyphenated it on a prior page.
+        if (!selectedStart && at && /[\p{L}\p{N}\p{M}]/u.test(text[at])) {
+          var prefix = text.slice(0, at).match(/[\p{L}\p{N}\p{M}]+$/u);
+          if (prefix) {
+            at -= prefix[0].length;
+            var rect = narrationRange(map[at], map[at]).getClientRects()[0];
+            if (rect && rect.right <= 0) {
+              var space = text.indexOf(" ", at);
+              if (space >= 0) at = space + 1;
+            }
+          }
+        }
+        if (at) append(text.slice(0, at), map, 0);
+        index = passages.length;
+        boundary = null;
+      }
+      append(text.slice(at), map, at);
+    });
+    var root = document.documentElement;
+    return {
+      passages: passages,
+      index: endBoundary ? 0 : (boundary || index >= passages.length ? Math.max(0, passages.length - 1) : index),
+      language: root.lang || root.getAttribute("xml:lang") || document.body.lang || undefined
+    };
+  }
+
+  var narrationCue = null;
+
+  function narrationRange(first, last) {
+    var range = document.createRange();
+    range.setStart(first.node, first.offset);
+    range.setEnd(last.node, last.offset + 1);
+    return range;
+  }
+
+  // The synthesizer gives a duration, not word timestamps. Use the mobile
+  // player's weights for word length, numbers and punctuation.
+  function narrationWords(phrase, points) {
+    var tokens = /\p{N}+(?:[.,]\p{N}+)*|[\p{L}\p{M}]+(?:['’‐-][\p{L}\p{M}]+)*/gu;
+    var words = [], duration = 0;
+    for (var token; (token = tokens.exec(phrase)); ) {
+      var value = token[0];
+      var weight = 2 + Math.min(14, value.length) * (/^\p{N}/u.test(value) ? 2 : 1);
+      if (/[,;:—–]/.test(phrase[tokens.lastIndex] || "")) weight += 3;
+      duration += weight;
+      words.push({ first: points[token.index], last: points[tokens.lastIndex - 1], end: duration });
+    }
+    return words;
+  }
+
+  function followNarration() {
+    var cue = narrationCue;
+    if (!cue || !cue.follow || cue.fits) return false;
+    // A spread already shows both columns. Only turn when the spoken word
+    // actually leaves it, including mid-sentence after a font/size change.
+    // Most passages fit entirely. Avoid all geometry reads on their ticks.
+    var rects = cue.range.getClientRects();
+    if (!rects.length) return false;
+    if (pendingScrollTarget == null && rects[0].left >= 0 && rects[rects.length - 1].left < window.innerWidth) {
+      cue.fits = true;
+      return false;
+    }
+    var rect = cue.currentRange ? cue.currentRange.getClientRects()[0] : rects[0];
+    if (!rect || (rect.left >= 0 && rect.left < window.innerWidth && pendingScrollTarget == null)) return false;
+    scrollToPage(pageForRect(rect), false);
+    return true;
+  }
+
+  function narrationProgress(fraction) {
+    var cue = narrationCue;
+    if (!cue || !Number.isFinite(fraction)) return;
+    var words = cue.words;
+    if (words.length) {
+      var time = clamp(fraction, 0, 1) * words[words.length - 1].end;
+      var i = 0;
+      while (i + 1 < words.length && words[i].end <= time) i++;
+      if (cue.current === i) return;
+      cue.current = i;
+      cue.currentRange = narrationRange(words[i].first, words[i].last);
+      if (cue.word) {
+        cue.word.clear();
+        cue.word.add(cue.currentRange);
+        if (cue.remaining) cue.next.delete(cue.remaining);
+        cue.remaining = null;
+        if (i + 1 < words.length) {
+          var first = words[i + 1].first;
+          cue.remaining = cue.range.cloneRange();
+          cue.remaining.setStart(first.node, first.offset);
+          cue.next.add(cue.remaining);
+        }
+      }
+    }
+    if (followNarration()) notifyPageChanged();
+  }
+
+  function setNarrationRange(locator, follow, fraction) {
+    // CSS ranges don't insert nodes or change the selection, notes or saved
+    // highlights. Clear only our own ranges when switching passages.
+    var registry = window.CSS && window.Highlight && CSS.highlights;
+    if (registry) {
+      for (var name of ["kodi-narration", "kodi-narration-next", "kodi-narration-word"]) {
+        var highlight = registry.get(name);
+        if (highlight) highlight.clear();
+        else registry.set(name, new Highlight());
+      }
+    }
+    narrationCue = null;
     if (!locator || locator.spineIndex !== state.spineIndex) return;
     var range = rangeFromLocator(locator);
     if (!range) return;
-    highlight.add(range);
-    if (follow) goToPosition(locator.start, false);
+    var cue = { range: range, follow: follow, words: [] };
+    walkNarration(range, function (text, map) {
+      cue.words = narrationWords(text, map);
+    });
+    if (registry) {
+      registry.get("kodi-narration").add(range);
+      cue.word = registry.get("kodi-narration-word");
+      cue.next = registry.get("kodi-narration-next");
+      // When browsing independently keep the rest of the book at full contrast.
+      if (follow) {
+        var upcoming = range.cloneRange();
+        upcoming.collapse(false);
+        var layer = document.getElementById(LAYER_ID);
+        if (layer) upcoming.setEndBefore(layer);
+        else upcoming.setEnd(document.body, document.body.childNodes.length);
+        if (!upcoming.collapsed) cue.next.add(upcoming);
+      }
+    }
+    narrationCue = cue;
+    narrationProgress(fraction || 0);
   }
 
   function blockParent(node) {
@@ -2402,13 +2566,10 @@
     setReadingMarker: setReadingMarker,
     setReadingMarkerPlacement: setReadingMarkerPlacement,
     clearSelection: clearSelection,
-    narrationText: function (spineIndex) {
-      var passages = narrationPassages(spineIndex);
-      return passages && passages.map(function (passage) { return passage.text; }).join("\n\n");
+    narrationChapter: function (spineIndex, start, end, fromChapterStart) {
+      return JSON.stringify(narrationChapter(spineIndex, start, end, fromChapterStart));
     },
-    narrationPassages: function (spineIndex, start, end, fromChapterStart) {
-      return JSON.stringify(narrationPassages(spineIndex, start, end, fromChapterStart));
-    },
+    narrationProgress: narrationProgress,
     setNarrationRange: setNarrationRange,
     extractSurroundingPassage: function (start, end) {
       try {

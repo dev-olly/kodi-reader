@@ -11,6 +11,13 @@ struct ReadAloudPlayerBar: View {
     let cover: NSImage?
     let theme: ReaderTheme
     @Binding var followText: Bool
+    let bookmarked: Bool
+    let bookmarks: [ListeningHistory.Place]
+    let chapters: [String]
+    let chapterIndex: Int
+    let onBookmark: () -> Void
+    let onJump: (ListeningHistory.Place) -> Void
+    let onChapter: (Int) -> Void
     let onPlay: () -> Void
     let onClose: () -> Void
 
@@ -19,56 +26,89 @@ struct ReadAloudPlayerBar: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Text(time(narration.elapsed / Double(narration.rate)))
-                    .frame(minWidth: 34, alignment: .leading)
-                ReadAloudScrubber(progress: narration.progress, enabled: narration.hasSession,
-                                  color: theme.accent, track: theme.border) {
-                    narration.seek(to: $0 * narration.duration)
-                }
-                Text((narration.hasEstimatedDuration ? "~" : "−") + time(narration.remaining))
-                    .frame(minWidth: 38, alignment: .trailing)
-                    .help(narration.hasEstimatedDuration ? "Estimated time remaining in this chapter" : "Time remaining in this chapter")
-            }
-            .font(.system(size: 10, weight: .medium, design: .monospaced))
-            .foregroundStyle(theme.muted)
-            .padding(.horizontal, 26)
-            .padding(.top, 11)
+            ReadAloudTimeline(narration: narration, theme: theme)
+                .id(chapterIndex)
+                .padding(.top, 7)
 
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 22) {
-                    bookIdentity.frame(maxWidth: .infinity, alignment: .leading)
-                    transport
-                    preferences.frame(maxWidth: .infinity, alignment: .trailing)
-                }
-                .frame(minWidth: 780)
-
-                VStack(spacing: 14) {
-                    HStack(spacing: 10) {
-                        bookIdentity
-                        Spacer(minLength: 8)
-                        closeButton
-                    }
-                    HStack(spacing: 12) {
-                        speedButton.frame(maxWidth: .infinity, alignment: .leading)
-                        transport
-                        HStack(spacing: 14) {
-                            followButton
-                            voiceButton(compact: true)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                    }
-                }
+                wideBar(compact: false)
+                wideBar(compact: true)
+                stackedBar
             }
-            .padding(.horizontal, 26)
-            .padding(.top, 4)
-            .padding(.bottom, 15)
+            .padding(.top, 5)
+            .padding(.bottom, 14)
         }
+        .padding(.horizontal, 20)
         .foregroundStyle(theme.uiForeground)
         .background(theme.uiBackground)
         .overlay(alignment: .top) { theme.border.opacity(0.8).frame(height: 1) }
         .tint(theme.accent)
         .accessibilityIdentifier("read-aloud-player")
+    }
+
+    private func wideBar(compact: Bool) -> some View {
+        HStack(spacing: compact ? 12 : 20) {
+            chapterButton
+                .frame(minWidth: 150, idealWidth: compact ? 198 : 284, maxWidth: .infinity, alignment: .leading)
+            transport
+            HStack(spacing: compact ? 6 : 11) {
+                speedButton
+                sleepButton
+                followButton
+                bookmarkButtons
+                if !compact {
+                    Rectangle().fill(theme.border).frame(width: 1, height: 20)
+                }
+                voiceButton(compact: compact)
+                closeButton
+            }
+            .fixedSize()
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+
+    private var stackedBar: some View {
+        VStack(spacing: 9) {
+            HStack(spacing: 8) {
+                chapterButton.frame(maxWidth: .infinity, alignment: .leading)
+                sleepButton
+                bookmarkButtons
+                closeButton
+            }
+            HStack(spacing: 8) {
+                speedButton.frame(maxWidth: .infinity, alignment: .leading)
+                transport
+                HStack(spacing: 6) {
+                    followButton
+                    voiceButton(compact: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
+    }
+
+    private var chapterButton: some View {
+        Menu {
+            ForEach(chapters.indices, id: \.self) { index in
+                Button { onChapter(index) } label: {
+                    if index == chapterIndex {
+                        Label(chapters[index], systemImage: "checkmark")
+                    } else {
+                        Text(chapters[index])
+                    }
+                }
+            }
+        } label: {
+            bookIdentity
+                .contentShape(.rect)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .disabled(chapters.isEmpty)
+        .help("\(title)\n\(status)\nChoose a chapter")
+        .accessibilityLabel("Choose a chapter")
+        .accessibilityValue("\(title), \(status)")
     }
 
     private var bookIdentity: some View {
@@ -89,12 +129,19 @@ struct ReadAloudPlayerBar: View {
             .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 5) {
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(theme.muted)
+                }
                 HStack(spacing: 6) {
                     if narration.phase == .playing {
                         Circle().fill(theme.accent).frame(width: 4, height: 4)
+                    } else if case .failed = narration.phase {
+                        Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
                     }
                     Text(status)
                         .font(.system(size: 11))
@@ -104,20 +151,33 @@ struct ReadAloudPlayerBar: View {
                 }
             }
         }
-        .frame(minWidth: 140, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var status: String {
         switch narration.phase {
-        case .preparing: return "Preparing your audio…"
+        case .preparing: return narration.hasSession ? subtitle : "Preparing your audio…"
         case .failed(let message): return message
         case .idle: return narration.isFinished ? "Listening complete" : subtitle
         case .playing, .paused: return subtitle
         }
     }
 
+    private var playLabel: String {
+        switch narration.phase {
+        case .preparing: return "Preparing narration"
+        case .playing: return "Pause narration"
+        case .paused: return "Resume narration"
+        case .failed: return "Retry narration"
+        case .idle: return narration.isFinished ? "Replay chapter" : "Play narration"
+        }
+    }
+
     private var transport: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 10) {
+            iconButton("backward.end.fill", label: "Previous passage", size: 14) { narration.movePassage(-1) }
+                .disabled(!narration.hasSession || narration.passageIndex == 0)
+
             iconButton("gobackward.15", label: "Back 15 seconds") { narration.skip(by: -15) }
                 .disabled(!narration.hasSession)
 
@@ -126,6 +186,10 @@ struct ReadAloudPlayerBar: View {
                     Circle().fill(theme.accent)
                     if narration.phase == .preparing {
                         ProgressView().controlSize(.small).tint(theme.uiBackground)
+                    } else if case .failed = narration.phase {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(theme.uiBackground)
                     } else {
                         Image(systemName: narration.phase == .playing ? "pause.fill" : "play.fill")
                             .font(.system(size: 17, weight: .semibold))
@@ -138,11 +202,13 @@ struct ReadAloudPlayerBar: View {
             }
             .buttonStyle(.plain)
             .disabled(narration.phase == .preparing)
-            .help(narration.phase == .playing ? "Pause · Space" : "Play · Space")
-            .accessibilityLabel(narration.phase == .playing ? "Pause narration" : "Play narration")
+            .help(playLabel + " · Space")
+            .accessibilityLabel(playLabel)
 
-            iconButton("goforward.15", label: "Forward 15 seconds") { narration.skip(by: 15) }
+            iconButton("goforward.30", label: "Forward 30 seconds") { narration.skip(by: 30) }
                 .disabled(!narration.hasSession)
+            iconButton("forward.end.fill", label: "Next passage", size: 14) { narration.movePassage(1) }
+                .disabled(narration.passageIndex + 1 >= narration.durations.count)
         }
     }
 
@@ -156,6 +222,8 @@ struct ReadAloudPlayerBar: View {
         }
         .buttonStyle(.plain)
         .help("Playback speed")
+        .accessibilityLabel("Playback speed")
+        .accessibilityValue(narration.rate.formatted(.number.precision(.fractionLength(0...2))) + "×")
         .popover(isPresented: $showingSpeed, arrowEdge: .top) { speedPicker }
     }
 
@@ -173,13 +241,70 @@ struct ReadAloudPlayerBar: View {
         .accessibilityAddTraits(followText ? .isSelected : [])
     }
 
-    private var preferences: some View {
-        HStack(spacing: 20) {
-            speedButton
-            followButton
-            Rectangle().fill(theme.border).frame(width: 1, height: 20)
-            voiceButton(compact: false)
-            closeButton
+    private var sleepButton: some View {
+        Menu {
+            if let until = narration.sleepUntil {
+                Text("Pauses at \(until.formatted(date: .omitted, time: .shortened))")
+                Button("Turn Off Timer") { narration.setSleepMinutes(0) }
+                Divider()
+            }
+            ForEach([5, 10, 15, 30, 60], id: \.self) { minutes in
+                Button("\(minutes) minutes") { narration.setSleepMinutes(minutes) }
+            }
+        } label: {
+            Group {
+                if let until = narration.sleepUntil {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        VStack(spacing: 2) {
+                            Image(systemName: "moon.zzz.fill").font(.system(size: 13))
+                            Text(listeningTime(ceil(until.timeIntervalSince(context.date))))
+                                .font(.system(size: 9, weight: .medium)).monospacedDigit()
+                        }
+                        .foregroundStyle(theme.accent)
+                    }
+                } else {
+                    Image(systemName: "moon.zzz").font(.system(size: 16))
+                }
+            }
+            .frame(width: 36, height: 32)
+            .contentShape(.rect)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .disabled(!narration.isActive)
+        .help("Sleep timer")
+        .accessibilityLabel("Sleep timer")
+        .accessibilityValue(narration.sleepUntil.map { "Pauses at " + $0.formatted(date: .omitted, time: .shortened) } ?? "Off")
+    }
+
+    private var bookmarkButtons: some View {
+        HStack(spacing: 0) {
+            iconButton(bookmarked ? "bookmark.fill" : "bookmark",
+                       label: bookmarked ? "Remove listening bookmark" : "Bookmark passage",
+                       size: 15, action: onBookmark)
+                .foregroundStyle(bookmarked ? theme.accent : theme.uiForeground)
+                .disabled(!narration.hasSession || (narration.phase != .playing && narration.phase != .paused))
+
+            Menu {
+                if bookmarks.isEmpty {
+                    Text("No listening bookmarks")
+                }
+                ForEach(bookmarks) { place in
+                    Button(place.label) { onJump(place) }
+                }
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(theme.muted)
+                    .frame(width: 18, height: 32)
+                    .contentShape(.rect)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .help("Listening bookmarks")
+            .accessibilityLabel("Listening bookmarks")
         }
     }
 
@@ -230,7 +355,7 @@ struct ReadAloudPlayerBar: View {
                 .tint(theme.accent)
                 .accessibilityLabel("Playback speed")
             HStack(spacing: 6) {
-                ForEach([Float(0.75), 1, 1.25, 1.5, 2], id: \.self) { rate in
+                ForEach([Float(0.75), 1, 1.25, 1.5, 1.75, 2], id: \.self) { rate in
                     Button {
                         narration.rate = rate
                     } label: {
@@ -246,7 +371,7 @@ struct ReadAloudPlayerBar: View {
             }
         }
         .padding(18)
-        .frame(width: 258)
+        .frame(width: 300)
         .foregroundStyle(theme.uiForeground)
         .background(theme.uiBackground)
     }
@@ -310,53 +435,87 @@ struct ReadAloudPlayerBar: View {
         case .bmFable: return "Rich & expressive · British"
         }
     }
-
-    private func time(_ seconds: TimeInterval) -> String {
-        let value = Int(max(0, seconds))
-        return String(format: "%d:%02d", value / 60, value % 60)
-    }
 }
 
-private struct ReadAloudScrubber: View {
-    let progress: Double
-    let enabled: Bool
-    let color: Color
-    let track: Color
-    let onSeek: (Double) -> Void
-    @State private var scrubbed: Double?
-    @State private var hovering = false
+private func listeningTime(_ seconds: TimeInterval) -> String {
+    let value = Int(max(0, seconds))
+    if value >= 3600 {
+        return String(format: "%d:%02d:%02d", value / 3600, value / 60 % 60, value % 60)
+    }
+    return String(format: "%d:%02d", value / 60, value % 60)
+}
+
+/// Keep clock ticks local to the timeline. Hover previews the destination
+/// and a drag makes a single seek when the listener releases the pointer.
+private struct ReadAloudTimeline: View {
+    let narration: ReadAloudController
+    let theme: ReaderTheme
+    @GestureState private var scrubbed: Double?
+    @State private var hovered: Double?
 
     var body: some View {
-        GeometryReader { geometry in
-            let fraction = scrubbed ?? progress
-            ZStack(alignment: .leading) {
-                Capsule().fill(track).frame(height: 3)
-                Capsule().fill(color).frame(width: max(0, geometry.size.width * fraction), height: 3)
-                Circle().fill(color).frame(width: 9, height: 9)
-                    .offset(x: max(0, geometry.size.width * fraction - 4.5))
-                    .opacity(enabled && (hovering || scrubbed != nil) ? 1 : 0)
-            }
-            .frame(height: geometry.size.height)
-            .contentShape(.rect)
-            .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { value in
-                    guard enabled else { return }
-                    scrubbed = min(1, max(0, value.location.x / max(1, geometry.size.width)))
+        let duration = narration.duration
+        let rate = Double(narration.rate)
+        let progress = duration > 0 ? min(1, max(0, narration.elapsed / duration)) : 0
+        let position = (scrubbed ?? progress) * duration
+        let remaining = max(0, duration - position) / rate
+        HStack(spacing: 12) {
+            Text(listeningTime(position / rate))
+                .frame(minWidth: 34, alignment: .leading)
+            track(progress: progress, duration: duration)
+                .frame(height: 20)
+                .accessibilityElement()
+                .accessibilityLabel("Listening progress")
+                .accessibilityValue("\(listeningTime(position / rate)) of \(listeningTime(duration / rate))")
+                .accessibilityAdjustableAction { direction in
+                    narration.skip(by: direction == .increment ? 15 : -15)
                 }
-                .onEnded { _ in
-                    if let scrubbed { onSeek(scrubbed) }
-                    scrubbed = nil
+                .disabled(duration <= 0)
+            Text((narration.hasEstimatedDuration ? "≈ " : "−") + listeningTime(remaining))
+                .frame(minWidth: 38, alignment: .trailing)
+                .help(narration.hasEstimatedDuration ? "Estimated time remaining in this chapter" : "Time remaining in this chapter")
+        }
+        .font(.system(size: 10, weight: .medium, design: .monospaced))
+        .foregroundStyle(theme.muted)
+    }
+
+    private func track(progress: Double, duration: TimeInterval) -> some View {
+        GeometryReader { geometry in
+            let width = max(1, geometry.size.width)
+            let position = width * (scrubbed ?? progress)
+            let preview = scrubbed ?? hovered
+            ZStack(alignment: .leading) {
+                Capsule().fill(theme.border).frame(height: 4)
+                Capsule().fill(theme.accent).frame(width: position, height: 4)
+                if let preview, duration > 0 {
+                    Circle().fill(theme.accent).frame(width: 10, height: 10)
+                        .offset(x: position - 5)
+                    Text(listeningTime(preview * duration / Double(narration.rate)))
+                        .foregroundStyle(theme.uiBackground)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(theme.uiForeground, in: .rect(cornerRadius: 6))
+                        .fixedSize()
+                        .frame(width: 66)
+                        .offset(x: min(max(0, width * preview - 33), max(0, width - 66)), y: -22)
+                        .allowsHitTesting(false)
+                }
+            }
+            .frame(width: width, height: geometry.size.height, alignment: .leading)
+            .contentShape(.rect)
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let location): hovered = min(1, max(0, location.x / width))
+                case .ended: hovered = nil
+                }
+            }
+            .gesture(DragGesture(minimumDistance: 0)
+                .updating($scrubbed) { value, state, _ in
+                    state = min(1, max(0, value.location.x / width))
+                }
+                .onEnded { value in
+                    narration.seek(to: min(1, max(0, value.location.x / width)) * duration)
                 })
-            .onHover { hovering = $0 }
         }
-        .frame(height: 16)
-        .accessibilityElement()
-        .accessibilityLabel("Listening progress")
-        .accessibilityValue("\(Int(progress * 100)) percent of chapter")
-        .accessibilityAdjustableAction { direction in
-            guard enabled else { return }
-            onSeek(min(1, max(0, progress + (direction == .increment ? 0.02 : -0.02))))
-        }
-        .help("Seek in this chapter")
     }
 }

@@ -708,6 +708,7 @@ public struct BookRecord: Codable, Identifiable, Sendable {
     public var progress: Double
     public var annotations: [Annotation]
     public var bookmarks: [Bookmark]
+    public var listening: ListeningState?
     public var reminders: [ResearchReminder]
     /// Ask AI conversation for this book. Optional so older library files decode.
     /// Kept as the active thread's messages; prefer `chats` for the full history.
@@ -784,7 +785,7 @@ public struct BookRecord: Codable, Identifiable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, title, author, documentKind, fileBookmark, lastKnownPath
         case importedRelativePath, addedAt, lastOpenedAt, position, progress, annotations
-        case bookmarks, reminders, chatMessages, chats, activeChatID, sourceURL, cloudIdentity, cloudFile, isHiddenFromRecents
+        case bookmarks, listening, reminders, chatMessages, chats, activeChatID, sourceURL, cloudIdentity, cloudFile, isHiddenFromRecents
     }
 
     public init(from decoder: Decoder) throws {
@@ -802,6 +803,7 @@ public struct BookRecord: Codable, Identifiable, Sendable {
         progress = try container.decodeIfPresent(Double.self, forKey: .progress) ?? 0
         annotations = try container.decodeIfPresent([Annotation].self, forKey: .annotations) ?? []
         bookmarks = try container.decodeIfPresent([Bookmark].self, forKey: .bookmarks) ?? []
+        listening = try container.decodeIfPresent(ListeningState.self, forKey: .listening)
         reminders = try container.decodeIfPresent([ResearchReminder].self, forKey: .reminders) ?? []
         chatMessages = try container.decodeIfPresent([ChatMessage].self, forKey: .chatMessages)
         chats = try container.decodeIfPresent([ChatThread].self, forKey: .chats)

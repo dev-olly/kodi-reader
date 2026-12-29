@@ -73,7 +73,7 @@ final class AppModel {
     let audioNotes = AudioNoteController()
     let audioTranscription = AudioTranscriptionController()
     private(set) var audioTranscriptionErrors: [AudioTranscriptionScope: [UUID: String]] = [:]
-    @ObservationIgnored var suspendNarration: (() -> Void)?
+    @ObservationIgnored weak var narration: ReadAloudController?
 
     private var analyticsContentType: AnalyticsContentType? {
         guard let book else { return nil }
@@ -124,6 +124,7 @@ final class AppModel {
         readingProgress = ReadingProgress(directory: root)
         let store = LibraryStore(fileURL: root.appendingPathComponent("library.json"))
         self.store = store
+        ListeningHistory.migrate(in: store)
         let iCloudEnabled = (Bundle.main.object(forInfoDictionaryKey: "iCloudSyncEnabled") as? String) == "YES"
         self.sync = LibrarySyncService(store: store, iCloudEnabled: iCloudEnabled,
             googleClientID: Bundle.main.object(forInfoDictionaryKey: "GoogleDriveClientID") as? String,
@@ -189,7 +190,7 @@ final class AppModel {
                 chapterTitle: self?.reader?.chapterTitle
             )
         }
-        audioNotes.beforeAudioActivity = { [weak self] in self?.suspendNarration?() }
+        audioNotes.beforeAudioActivity = { [weak self] in self?.narration?.pause() }
         audioNotes.onAnalyticsEvent = { [weak self] event in self?.analytics.record(event) }
         audioNotes.onAnalyticsActivityChanged = { [weak self] activity, active in
             self?.analytics.setFeatureActivity(activity, active: active)
@@ -337,6 +338,8 @@ final class AppModel {
             reminderBooks = store.allBooks()
             errorMessage = nil
             chat.load(threads: record.conversationThreads, activeID: record.activeChatID)
+            // A phone may have paused since the last foreground refresh.
+            if book.kind == .epub, sync.provider == .iCloud { sync.syncNow() }
             if existing == nil { analytics.record(.bookImported, content: analyticsContentType) }
         } catch {
             if didScope { url.stopAccessingSecurityScopedResource() }
@@ -433,6 +436,10 @@ final class AppModel {
     }
 
     private func completeClosingBook() {
+        // Save while the old book is still active. SwiftUI may deliver
+        // onDisappear only after the replacement document has opened.
+        narration?.stop()
+        narration = nil
         analytics.setReadingContent(nil)
         for token in noteAnalyticsEdits.values { analytics.endEditing(token: token) }
         for edits in sketchAnalyticsEdits.values {
@@ -484,6 +491,7 @@ final class AppModel {
     }
 
     func flush(completion: ((Bool) -> Void)? = nil) {
+        narration?.checkpoint()
         readingProgress.checkpoint()
         flushNoteEditors { [self] succeeded in
             if succeeded { sync.checkpoint() }
@@ -573,10 +581,35 @@ final class AppModel {
             return
         }
         record = updated
-        reader?.setAnnotations(updated.annotations)
-        reader?.setReminders(updated.reminders)
-        reader?.readingMarker = updated.readingMarker?.locator
-        if !chat.isStreaming { chat.mergeStoredThreads(updated.conversationThreads) }
+        if reader?.annotations != updated.annotations { reader?.setAnnotations(updated.annotations) }
+        if reader?.reminders != updated.reminders { reader?.setReminders(updated.reminders) }
+        if reader?.readingMarker != updated.readingMarker?.locator { reader?.readingMarker = updated.readingMarker?.locator }
+        if !chat.isStreaming, chat.threads != updated.conversationThreads {
+            chat.mergeStoredThreads(updated.conversationThreads)
+        }
+    }
+
+    /// Merge just the cursor or pins changed by the player. Never assign a
+    /// stale whole record over reading progress, annotations or a remote pin.
+    @discardableResult
+    func saveListening(_ change: ListeningState, for bookID: String, immediate: Bool = true) -> Bool {
+        guard record?.id == bookID, change.isValid, store.record(for: bookID) != nil else { return false }
+        let update = { (book: inout BookRecord) in
+            book.listening = (book.listening ?? ListeningState()).merged(with: change)
+        }
+        do {
+            if immediate { try store.updateAndFlush(bookID, update) }
+            else { store.update(bookID, update) }
+            if let state = store.record(for: bookID)?.listening, record?.listening != state {
+                record?.listening = state
+                // Pause, seek and bookmark edits should leave this Mac promptly.
+                if immediate, sync.provider == .iCloud { sync.syncNow() }
+            }
+            return true
+        } catch {
+            errorMessage = "Couldn’t save your listening position. " + error.localizedDescription
+            return false
+        }
     }
 
     func downloadForOffline(_ record: BookRecord, openAfter: Bool = false) {
@@ -612,7 +645,10 @@ final class AppModel {
 
     func deleteEverywhere(_ record: BookRecord) {
         let remove = { [self] in
-            do { try sync.deleteEverywhere(record) }
+            do {
+                try sync.deleteEverywhere(record)
+                ListeningHistory.remove(bookID: record.id)
+            }
             catch { errorMessage = error.localizedDescription }
         }
         if self.record?.id == record.id { closeBook(completion: remove) }

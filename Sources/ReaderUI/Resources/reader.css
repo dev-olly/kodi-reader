@@ -94,7 +94,13 @@ html body.tei-text {
   background-color: var(--color-selection);
 }
 
-::highlight(kodi-narration) {
+/* Leave selection fills and annotation backgrounds intact while reading. */
+::highlight(kodi-narration-next) {
+  color: color-mix(in srgb, var(--color-text) 67%, var(--color-background));
+}
+
+::highlight(kodi-narration-word) {
+  color: var(--color-link);
   text-decoration-line: underline;
   text-decoration-color: var(--color-link);
   text-decoration-thickness: 2px;

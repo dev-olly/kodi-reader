@@ -21,7 +21,7 @@ public struct DriveAPIError: LocalizedError {
 
 /// Drive appDataFolder transport. Metadata is an append-only set of revisions;
 /// a writer never replaces another device's note, drawing, or conversation.
-@MainActor
+@LibrarySyncActor
 public final class GoogleDriveSyncTransport: SyncTransport {
     public var onEvent: ((SyncTransportEvent) async throws -> Void)?
     public private(set) var accountEmail: String?
@@ -122,12 +122,13 @@ public final class GoogleDriveSyncTransport: SyncTransport {
             // category, so a crash cannot skip messages that arrived while off.
             try await saveState("drive.cursor", Data())
         }
-        // Pre-reminder clients ignore the new filename prefix while advancing
-        // their cursor. Discover those files once when this client upgrades.
-        if states["drive.remindersV1"] != Data([1]) {
+        // Older clients skip new filename prefixes while advancing the cursor.
+        // Rescan once on upgrade to discover existing reminders and listening.
+        if states["drive.remindersV1"] != Data([1]) || states["drive.listeningV1"] != Data([1]) {
             cursor = nil; index.removeAll(); lastDelivered.removeAll()
             try await saveState("drive.cursor", Data())
             try await saveState("drive.remindersV1", Data([1]))
+            try await saveState("drive.listeningV1", Data([1]))
         }
         if aiEnabled != enabledAI { try await saveState("drive.aiEnabled", Data((aiEnabled ? "1" : "0").utf8)) }
         enabledAI = aiEnabled
@@ -230,19 +231,24 @@ public final class GoogleDriveSyncTransport: SyncTransport {
             let envelope = Envelope(logicalID: logicalID, entity: stored, parents: parents,
                                     ancestor: nil, payload: payload)
             let body = try SyncCoding.encode(envelope)
-            let name = entity.kind == .position
-                ? "kodi-v1-position-" + SyncCoding.hash(Data("\(entity.id):\(entity.deviceID)".utf8))
-                : (entity.kind == .reminder ? "kodi-v1-reminder-\(logicalID)" : "kodi-v1-entity-\(logicalID)")
+            // A bounded file per device for frequent playhead updates, as for reading.
+            let rolling = entity.kind == .position || entity.kind == .listening
+            let type: String
+            switch entity.kind {
+            case .position, .listening, .chat, .reminder: type = entity.kind.rawValue
+            default: type = "entity"
+            }
+            let key = rolling ? SyncCoding.hash(Data("\(entity.id):\(entity.deviceID)".utf8)) : logicalID
+            let name = "kodi-v1-\(type == "chat" ? "entity" : type)-\(key)"
             let existing = try await listFiles(query: "name = '\(name)'").first
             let file: FileInfo
-            if let existing, entity.kind == .position {
-                file = try await updateFile(existing.id, name: name, type: "position", data: body)
+            if let existing, rolling {
+                file = try await updateFile(existing.id, name: name, type: type, data: body)
             } else if let existing { file = existing }
-            else { file = try await createFile(name: name,
-                type: entity.kind == .chat ? "chat" : (entity.kind == .position ? "position" : (entity.kind == .reminder ? "reminder" : "entity")), data: body) }
+            else { file = try await createFile(name: name, type: type, data: body) }
             try check(token)
             let revision = Revision(fileID: file.id, logicalID: logicalID, entity: entity, parents: parents, ancestor: ancestor)
-            if entity.kind == .position { index[entity.id]?.removeAll { $0.fileID == file.id } }
+            if rolling { index[entity.id]?.removeAll { $0.fileID == file.id } }
             index[entity.id, default: []].append(revision)
             needsMerge[entity.id] = nil
             try await saveState("drive.index", try SyncCoding.encode(index))
@@ -316,7 +322,7 @@ public final class GoogleDriveSyncTransport: SyncTransport {
                 resolved.insert(contentsOf: merge, at: 0)
             }
             let main = resolved[0]
-            if branches.count > 1 && main.kind != .position {
+            if branches.count > 1 && main.kind != .position && main.kind != .listening {
                 for entity in resolved { needsMerge[entity.id] = entity }
             }
             for entity in resolved {
@@ -351,7 +357,8 @@ public final class GoogleDriveSyncTransport: SyncTransport {
         guard let name = file.name else { return }
         if name == "kodi-v1-marker" { markerID = file.id; return }
         if name.hasPrefix("kodi-v1-asset-") { assetFiles[name] = file.id; return }
-        guard name.hasPrefix("kodi-v1-entity-") || name.hasPrefix("kodi-v1-position-") || name.hasPrefix("kodi-v1-reminder-") else { return }
+        guard name.hasPrefix("kodi-v1-entity-") || name.hasPrefix("kodi-v1-position-") || name.hasPrefix("kodi-v1-reminder-")
+                || name.hasPrefix("kodi-v1-listening-") else { return }
         if file.appProperties?["kodiType"] == "chat" && !enabledAI { return }
         let source = try await downloadFile(file.id)
         defer { try? FileManager.default.removeItem(at: source) }
@@ -381,7 +388,8 @@ public final class GoogleDriveSyncTransport: SyncTransport {
             + Data(envelope.parents.sorted().joined(separator: ",").utf8))
         guard envelope.schema == 1, envelope.logicalID == expectedID,
               ((name == "kodi-v1-reminder-\(envelope.logicalID)" && entity.kind == .reminder) ||
-               (name == "kodi-v1-entity-\(envelope.logicalID)" && entity.kind != .reminder) ||
+               (name == "kodi-v1-entity-\(envelope.logicalID)" && entity.kind != .reminder && entity.kind != .listening) ||
+               (name.hasPrefix("kodi-v1-listening-") && entity.kind == .listening) ||
                (name.hasPrefix("kodi-v1-position-") && entity.kind == .position)) else {
             throw SyncFailure.unsupportedSchema
         }

@@ -1,5 +1,6 @@
 import AppKit
 import EpubKit
+import FluidAudio
 import ReaderUI
 import SwiftUI
 
@@ -12,10 +13,15 @@ struct ReaderScreen: View {
     @State private var isShowingTypography = false
     @State private var isShowingReadAloud = false
     @State private var narration = ReadAloudController()
-    @State private var speechPassages: [ReaderNarrationPassage] = []
+    @State private var speechChapter: ReaderNarrationChapter?
+    @State private var lastLocalResume: ListeningResume?
     @State private var listeningChapter = 0
     @State private var listeningChapterTitle = ""
-    @State private var followSpokenText = true
+    @AppStorage("listening.follow") private var followSpokenText = true
+    @AppStorage("listening.voice") private var listeningVoice = "af_heart"
+    @AppStorage("listening.rate") private var listeningRate = 1.0
+    @State private var listeningTitles: [String] = []
+    @State private var requestedSource = ListeningSource.visible
     @State private var narrationCover: NSImage?
     @State private var editingAnnotation: Annotation?
     @State private var noteEditorRequestID: UUID?
@@ -44,95 +50,7 @@ struct ReaderScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        @Bindable var model = model
-
-        HStack(spacing: 0) {
-            page
-                .frame(maxWidth: .infinity)
-        }
-        .padding(.trailing, model.workspace != .closed && !usesWorkspaceOverlay ? workspaceWidth : 0)
-        .overlay(alignment: .trailing) {
-            if model.workspace != .closed {
-                workspacePanel
-                    .frame(width: activeWorkspaceWidth)
-                    .shadow(color: .black.opacity(usesWorkspaceOverlay ? 0.12 : 0), radius: 16, x: -6)
-            }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if isShowingReadAloud {
-                ReadAloudPlayerBar(
-                    narration: narration,
-                    title: model.record?.title ?? book.title,
-                    subtitle: book.author + " · " + listeningChapterTitle,
-                    cover: narrationCover,
-                    theme: model.settings.theme,
-                    followText: $followSpokenText,
-                    onPlay: toggleNarration,
-                    onClose: closeNarration
-                )
-            }
-        }
-        // A sidebar transition must not animate the web view through a series
-        // of intermediate widths and briefly expose reflowed text.
-        .animation(nil, value: model.workspace)
-            .toolbar { toolbarContent }
-            .task { model.startReading() }
-            .onAppear {
-                reader.onHighlightActivated = handleHighlightActivated
-                reader.onReminderActivated = handleReminderActivated
-                model.suspendNarration = { [weak narration] in
-                    if narration?.phase == .playing { narration?.pause() }
-                    else if narration?.phase == .preparing { narration?.stop() }
-                }
-                narration.beforePlayback = { [weak audioNotes = model.audioNotes] in
-                    guard let audioNotes, audioNotes.recordingID == nil else { return false }
-                    audioNotes.stopPlayback()
-                    return true
-                }
-                narration.onAnalyticsEvent = { [weak analytics = model.analytics] event in analytics?.record(event) }
-                narration.onAnalyticsActivityChanged = { [weak analytics = model.analytics] activity, active in
-                    analytics?.setFeatureActivity(activity, active: active)
-                }
-                reader.onReferenceNavigationWillBegin = { [weak narration] in narration?.pause() }
-                narrationCover = book.coverImageData.flatMap(NSImage.init(data:))
-                narration.onPassageChanged = { index in
-                    guard let index, speechPassages.indices.contains(index) else {
-                        reader.showNarrationPassage(nil)
-                        return
-                    }
-                    reader.showNarrationPassage(speechPassages[index].locator,
-                                                follow: followSpokenText && narration.phase == .playing)
-                }
-                narration.loadNextChapter = loadNextListeningChapter
-            }
-            .onChange(of: followSpokenText) { _, follow in
-                guard follow, narration.isActive, speechPassages.indices.contains(narration.passageIndex) else { return }
-                reader.showNarrationPassage(speechPassages[narration.passageIndex].locator, follow: true)
-            }
-            .sheet(item: sheetAnnotation) { annotation in
-                // Re-read from the model so color/status updates while the sheet is open.
-                NoteSheet(
-                    annotation: model.annotation(with: annotation.id) ?? annotation,
-                    autofocus: noteEditorAutofocus,
-                    isDark: model.settings.theme.isDark,
-                    onSave: { note, reconcile, completion in
-                        model.updateNote(note, for: annotation.id, reconcileSketches: reconcile, completion: completion)
-                    },
-                    onChangeColor: { model.changeColor($0, for: annotation.id) },
-                    onDelete: { deleteAnnotation(annotation.id) },
-                    onAskAI: { askAIAbout(annotation) },
-                    onTogglePlacement: { toggleNoteEditorPlacement() }
-                )
-            }
-            .onChange(of: model.settings.noteEditorPlacement) { _, placement in
-                handlePlacementChange(placement)
-            }
-            .onChange(of: model.reminderNoteToOpen, initial: true) { _, id in
-                guard let id else { return }
-                model.reminderNoteToOpen = nil
-                guard let annotation = model.annotation(with: id) else { return }
-                showNoteEditor(annotation, autofocus: false)
-            }
+        readerWithNotes
             .alert("Edit reminder", isPresented: $isEditingReminder) {
                 TextField("Topic to research", text: $reminderTitle)
                 Button("Save") { saveCapturedReminderTitle() }
@@ -187,8 +105,11 @@ struct ReaderScreen: View {
                 reader.onReferenceNavigationWillBegin = nil
                 narration.stop()
                 narration.onPassageChanged = nil
+                narration.onProgress = nil
+                narration.onCheckpoint = nil
+                narration.onFinished = nil
                 narration.loadNextChapter = nil
-                model.suspendNarration = nil
+                if model.narration === narration { model.narration = nil }
                 reader.cancelReadingMarkerPlacement()
                 model.isNoteEditorOpen = false
                 model.aiNoteTarget = nil
@@ -196,6 +117,101 @@ struct ReaderScreen: View {
             .background {
                 WindowWidthReader { windowWidth = $0 }
             }
+    }
+
+    private var readerWithNotes: some View {
+        readerWithPlayback
+            .sheet(item: sheetAnnotation) { annotation in
+                // Re-read from the model so color/status updates while the sheet is open.
+                NoteSheet(
+                    annotation: model.annotation(with: annotation.id) ?? annotation,
+                    autofocus: noteEditorAutofocus,
+                    isDark: model.settings.theme.isDark,
+                    onSave: { note, reconcile, completion in
+                        model.updateNote(note, for: annotation.id, reconcileSketches: reconcile, completion: completion)
+                    },
+                    onChangeColor: { model.changeColor($0, for: annotation.id) },
+                    onDelete: { deleteAnnotation(annotation.id) },
+                    onAskAI: { askAIAbout(annotation) },
+                    onTogglePlacement: { toggleNoteEditorPlacement() }
+                )
+            }
+            .onChange(of: model.settings.noteEditorPlacement) { _, placement in
+                handlePlacementChange(placement)
+            }
+            .onChange(of: model.reminderNoteToOpen, initial: true) { _, id in
+                guard let id else { return }
+                model.reminderNoteToOpen = nil
+                guard let annotation = model.annotation(with: id) else { return }
+                showNoteEditor(annotation, autofocus: false)
+            }
+    }
+
+    private var readerWithPlayback: some View {
+        readingLayout
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if isShowingReadAloud { listeningBar }
+            }
+            .toolbar { toolbarContent }
+            .task { model.startReading() }
+            .onAppear {
+                reader.onHighlightActivated = handleHighlightActivated
+                reader.onReminderActivated = handleReminderActivated
+                configureNarration()
+            }
+            .onChange(of: followSpokenText) { _, follow in
+                showCurrentPassage(follow: follow)
+            }
+            .onChange(of: narration.phase) { _, phase in
+                if phase == .paused { showCurrentPassage(follow: false) }
+            }
+            .onChange(of: model.record?.listening?.resume) { _, incoming in
+                // A paused player still holds the old audio buffer. Retire it
+                // on a handoff so Resume opens the newly synced location.
+                guard model.record?.id == book.bookID, narration.phase == .paused,
+                      incoming != lastLocalResume else { return }
+                closeNarration()
+            }
+            .onChange(of: narration.rate) { _, value in listeningRate = Double(value) }
+            .onChange(of: narration.voice) { _, value in listeningVoice = value.rawValue }
+    }
+
+    private var listeningBar: some View {
+        ReadAloudPlayerBar(
+            narration: narration,
+            title: model.record?.title ?? book.title,
+            subtitle: listeningChapterTitle,
+            cover: narrationCover,
+            theme: model.settings.theme,
+            followText: $followSpokenText,
+            bookmarked: currentPlaceIsSaved,
+            bookmarks: listeningHistory.bookmarks,
+            chapters: listeningTitles,
+            chapterIndex: listeningChapter,
+            onBookmark: toggleListeningBookmark,
+            onJump: { startNarration(from: .saved($0.cursor)) },
+            onChapter: { startNarration(from: .chapter($0)) },
+            onPlay: toggleNarration,
+            onClose: closeNarration
+        )
+    }
+
+    private var readingLayout: some View {
+        HStack(spacing: 0) {
+            page
+                .frame(maxWidth: .infinity)
+        }
+        .padding(.trailing, model.workspace != .closed && !usesWorkspaceOverlay ? workspaceWidth : 0)
+        .overlay(alignment: .trailing) {
+            if model.workspace != .closed {
+                workspacePanel
+                    .frame(width: activeWorkspaceWidth)
+                    .shadow(color: .black.opacity(usesWorkspaceOverlay ? 0.12 : 0), radius: 16, x: -6)
+            }
+        }
+        // A sidebar transition must not animate the web view through a series
+        // of intermediate widths and briefly expose reflowed text.
+        .animation(nil, value: model.workspace)
     }
 
     private var usesWorkspaceOverlay: Bool {
@@ -459,6 +475,13 @@ struct ReaderScreen: View {
                     .controlSize(.small)
                     .padding(10)
                     .background(.thinMaterial, in: .rect(cornerRadius: 8))
+            } else if reader.chapterLoadFailed {
+                HStack(spacing: 12) {
+                    Label("Couldn’t open this chapter.", systemImage: "exclamationmark.triangle")
+                    Button("Try Again") { reader.retryChapter() }
+                }
+                .padding(12)
+                .background(.regularMaterial, in: .rect(cornerRadius: 12))
             }
         }
         .animation(.easeInOut(duration: 0.18), value: reader.isLoading)
@@ -566,7 +589,7 @@ struct ReaderScreen: View {
                     },
                     onCopy: { copyToPasteboard(selection.text) },
                     onDismiss: { reader.clearSelection() },
-                    onListenFromHere: supportsReadAloud ? { startNarration(selection: selection) } : nil,
+                    onListenFromHere: supportsReadAloud ? { startNarration(from: .selection(selection.locator)) } : nil,
                     onAddReminder: {
                         beginReminder(title: selection.text, locator: selection.locator, quote: selection.text,
                                       chapter: reader.chapterTitle, anchor: selection.rect)
@@ -579,25 +602,120 @@ struct ReaderScreen: View {
 
     private var supportsReadAloud: Bool {
         guard let epub = reader.book else { return false }
-        let language = epub.publication.metadata.language?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let code = language?.split(whereSeparator: { $0 == "-" || $0 == "_" }).first
-        return code == nil || code == "en" || code == "eng" || code == "und"
+        return Self.canNarrate(epub.publication.metadata.language)
     }
 
-    private func startNarration(selection: ReaderSelection? = nil) {
+    private static func canNarrate(_ language: String?) -> Bool {
+        let code = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .split(whereSeparator: { $0 == "-" || $0 == "_" }).first
+        return code == nil || code == "en" || code == "eng" || code == "english" || code == "und"
+    }
+
+    private func configureNarration() {
+        guard case .epub(let epub) = book else { return }
+        let names = Dictionary(epub.publication.toc.flatMap(\.flattened).map { ($0.path, $0.title) },
+                               uniquingKeysWith: { first, _ in first })
+        listeningTitles = epub.publication.readingOrder.enumerated().map { index, item in
+            names[item.path] ?? "Chapter \(index + 1)"
+        }
+        model.narration = narration
+        if let legacy = ListeningHistory.legacy(bookID: book.bookID, chapters: listeningTitles.count),
+           model.saveListening(legacy, for: book.bookID) {
+            // Keep the local copy until the library has been written successfully.
+            ListeningHistory.remove(bookID: book.bookID)
+        }
+        narration.voice = ParadeeVoice(rawValue: listeningVoice) ?? .afHeart
+        narration.rate = (0.5...2).contains(listeningRate) ? Float(listeningRate) : 1
+        narration.beforePlayback = { [weak audioNotes = model.audioNotes] in
+            guard let audioNotes, audioNotes.recordingID == nil else { return false }
+            audioNotes.stopPlayback()
+            return true
+        }
+        narration.onAnalyticsEvent = { [weak analytics = model.analytics] event in analytics?.record(event) }
+        narration.onAnalyticsActivityChanged = { [weak analytics = model.analytics] activity, active in
+            analytics?.setFeatureActivity(activity, active: active)
+        }
+        reader.onReferenceNavigationWillBegin = { [weak narration] in narration?.pause() }
+        narrationCover = book.coverImageData.flatMap(NSImage.init(data:))
+        narration.onPassageChanged = { index in
+            guard index != nil else {
+                reader.showNarrationPassage(nil)
+                return
+            }
+            showCurrentPassage(follow: followSpokenText && narration.phase == .playing)
+        }
+        narration.onProgress = { [weak reader] fraction in reader?.updateNarrationProgress(fraction) }
+        narration.onCheckpoint = { index, fraction, immediate in
+            guard model.narration === narration,
+                  let cursor = speechChapter?.cursor(at: index, fraction: fraction) else { return }
+            let resume = nextListeningResume(cursor)
+            model.saveListening(ListeningState(resume: resume), for: book.bookID, immediate: immediate)
+        }
+        narration.onFinished = {
+            guard model.narration === narration else { return }
+            let finished = nextListeningResume(nil)
+            model.saveListening(ListeningState(resume: finished), for: book.bookID)
+        }
+        narration.loadNextChapter = {
+            try await loadListeningChapter(listeningChapter + 1)
+        }
+    }
+
+    private func showCurrentPassage(follow: Bool) {
+        guard narration.isActive, let passages = speechChapter?.passages,
+              passages.indices.contains(narration.passageIndex) else { return }
+        reader.showNarrationPassage(passages[narration.passageIndex].locator, follow: follow)
+    }
+
+    private func nextListeningResume(_ cursor: ListeningCursor?) -> ListeningResume {
+        let previous = model.record?.listening?.resume?.updatedAt ?? 0
+        let change = ListeningResume(updatedAt: max(ListeningHistory.now, previous + 1), cursor: cursor)
+        lastLocalResume = change
+        return change
+    }
+
+    private var listeningHistory: ListeningHistory {
+        ListeningHistory(model.record?.listening, chapters: listeningTitles)
+    }
+
+    private var currentPlaceIsSaved: Bool {
+        guard let speechChapter else { return false }
+        return listeningHistory.isBookmarked(in: speechChapter, index: narration.passageIndex)
+    }
+
+    private func toggleListeningBookmark() {
+        guard narration.isActive, let speechChapter else { return }
+        let index = narration.passageIndex
+        let fraction = narration.passageProgress
+        let pins = listeningHistory.toggle(in: speechChapter, index: index, fraction: fraction)
+        guard !pins.isEmpty else { return }
+        var change = ListeningState(bookmarks: pins)
+        if narration.phase == .playing, let cursor = speechChapter.cursor(at: index, fraction: fraction) {
+            change.resume = nextListeningResume(cursor)
+        }
+        model.saveListening(change, for: book.bookID)
+    }
+
+    private enum ListeningSource {
+        case visible, selection(Locator), saved(ListeningCursor), chapter(Int)
+    }
+
+    private func startNarration(from source: ListeningSource = .visible) {
+        guard model.audioNotes.recordingID == nil else { return }
         reader.pinRestoreCurrentPositionOnce()
-        listeningChapter = reader.spineIndex
-        listeningChapterTitle = reader.chapterTitle ?? book.author
-        followSpokenText = true
+        requestedSource = source
+        let index: Int
+        switch source {
+        case .visible: index = reader.spineIndex
+        case .selection(let locator): index = locator.spineIndex
+        case .saved(let cursor): index = cursor.spineIndex
+        case .chapter(let chapter): index = chapter
+        }
         reader.clearSelection()
         isShowingReadAloud = true
-        narration.start(passages: {
-            let passages = await reader.narrationPassages(from: selection?.locator)
-            guard !Task.isCancelled else { return nil }
-            speechPassages = passages ?? []
-            return passages?.map(\.text)
-        })
+        narration.start(chapter: { try await loadListeningChapter(index, source: source) })
+        // start() first checkpoints any previous session using its own chapter.
+        speechChapter = nil
     }
 
     private func toggleNarration() {
@@ -607,7 +725,10 @@ struct ReaderScreen: View {
         case .preparing: break
         case .failed:
             if narration.hasSession { narration.retry() }
-            else { startNarration() }
+            else {
+                if reader.chapterLoadFailed { reader.retryChapter() }
+                startNarration(from: requestedSource)
+            }
         case .idle:
             if narration.isFinished && narration.hasSession { narration.seek(to: 0) }
             else { startNarration() }
@@ -618,26 +739,81 @@ struct ReaderScreen: View {
         reader.pinRestoreCurrentPositionOnce()
         narration.stop()
         isShowingReadAloud = false
-        speechPassages = []
+        speechChapter = nil
     }
 
-    private func loadNextListeningChapter() async throws -> ReadAloudController.Chapter? {
-        guard case .epub(let epub) = book else { return nil }
-        var chapter = listeningChapter + 1
-        while epub.publication.readingOrder.indices.contains(chapter) {
-            let passages = try await ReaderController.narrationPassages(in: epub, chapter: chapter)
+    private func loadListeningChapter(_ start: Int, source: ListeningSource? = nil) async throws -> ReadAloudController.Chapter? {
+        guard case .epub(let epub) = book, listeningTitles.indices.contains(start) else { return nil }
+        var anchor: Locator?
+        var saved: ListeningCursor?
+        var useViewport = false
+        switch source {
+        case .visible: useViewport = true
+        case .selection(let locator): anchor = locator
+        case .saved(let cursor):
+            saved = cursor
+            if let position = cursor.start, cursor.offset == nil {
+                anchor = Locator(spineIndex: start, start: position)
+            }
+        case .chapter, nil: break
+        }
+
+        for index in listeningTitles.indices.dropFirst(start) {
             try Task.checkCancellation()
-            if !passages.isEmpty {
-                let nextChapter = chapter
-                return ReadAloudController.Chapter(passages: passages.map(\.text)) {
-                    listeningChapter = nextChapter
-                    listeningChapterTitle = epub.chapterTitle(forSpineIndex: nextChapter) ?? epub.title
-                    speechPassages = passages
+            let target = index == start ? anchor : nil
+            let chapter: ReaderNarrationChapter
+            if index == reader.spineIndex, index == start {
+                // Retrying an unreadable page in a second web view doubles the
+                // wait and can silently lose the user's viewport or selection.
+                guard let visible = await reader.narrationChapter(from: target, fromChapterStart: !useViewport) else {
+                    throw URLError(.cannotDecodeContentData)
+                }
+                chapter = visible
+            } else {
+                chapter = try await ReaderController.narrationChapter(in: epub, chapter: index, from: target)
+            }
+            try Task.checkCancellation()
+            guard !chapter.passages.isEmpty else { continue }
+            guard Self.canNarrate(chapter.language) else { throw ReadAloudController.SourceError.unsupportedLanguage }
+            let name = listeningTitles[index]
+            let position = saved.flatMap { chapter.target(for: $0) }
+            return ReadAloudController.Chapter(passages: chapter.passages.map(\.text), index: position?.index ?? chapter.index,
+                                               fraction: position?.fraction ?? 0,
+                                               title: model.record?.title ?? book.title, chapter: name) {
+                listeningChapter = index
+                listeningChapterTitle = name
+                speechChapter = chapter
+                if let resolved = listeningHistory.resolvingLegacy(in: chapter) {
+                    model.saveListening(resolved, for: book.bookID)
                 }
             }
-            chapter += 1
         }
         return nil
+    }
+
+    private var listenMenu: some View {
+        Menu {
+            Button("Listen from Here") { startNarration() }
+            if let place = listeningHistory.resume {
+                Button("Resume · " + place.label) { startNarration(from: .saved(place.cursor)) }
+                    .keyboardShortcut("l", modifiers: [.command, .option])
+            }
+            if !listeningHistory.bookmarks.isEmpty {
+                Section("Listening Bookmarks") {
+                    ForEach(listeningHistory.bookmarks) { place in
+                        Button(place.label) { startNarration(from: .saved(place.cursor)) }
+                    }
+                }
+            }
+        } label: {
+            Label("Listen", systemImage: "headphones")
+                .foregroundStyle(isShowingReadAloud ? model.settings.theme.accent : Color.primary)
+        } primaryAction: {
+            if isShowingReadAloud { closeNarration() }
+            else { startNarration() }
+        }
+        .quickHelp(isShowingReadAloud ? "Close audio player" : "Listen from here or choose a saved position")
+        .disabled(!isShowingReadAloud && (reader.errorMessage != nil || model.audioNotes.recordingID != nil))
     }
 
     private func copyToPasteboard(_ text: String) {
@@ -927,15 +1103,18 @@ struct ReaderScreen: View {
             UpdateButton()
 
             if supportsReadAloud {
-                Button {
-                    if isShowingReadAloud { closeNarration() }
-                    else { startNarration() }
-                } label: {
-                    Label("Listen", systemImage: "headphones")
-                        .foregroundStyle(isShowingReadAloud ? model.settings.theme.accent : Color.primary)
+                listenMenu
+                if !isShowingReadAloud, let place = listeningHistory.resume {
+                    Button {
+                        startNarration(from: .saved(place.cursor))
+                    } label: {
+                        Label("Resume", systemImage: "play.circle").labelStyle(.titleAndIcon)
+                    }
+                    .accessibilityLabel("Resume listening")
+                    .accessibilityValue(place.label)
+                    .quickHelp("Resume listening · " + place.label + " (⌥⌘L)")
+                    .disabled(model.audioNotes.recordingID != nil)
                 }
-                .quickHelp(isShowingReadAloud ? "Close audio player" : "Listen to this book")
-                .disabled(reader.isLoading || reader.errorMessage != nil)
             }
 
             Menu {

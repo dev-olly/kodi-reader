@@ -3,7 +3,7 @@ import Foundation
 import Observation
 import OSLog
 
-@MainActor @Observable
+@LibrarySyncActor @Observable
 public final class LibrarySyncCoordinator {
     public private(set) var preferences: SyncPreferences
     public let status = SyncStatus()
@@ -15,6 +15,8 @@ public final class LibrarySyncCoordinator {
     @ObservationIgnored private let logger = Logger(subsystem: "com.olly.KodiReader", category: "Sync")
     @ObservationIgnored private let transport: any SyncTransport
     @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private let positionSendInterval: TimeInterval
+    @ObservationIgnored private let downloadsNoteMediaDuringSync: Bool
     @ObservationIgnored private var journal: SyncJournal
     @ObservationIgnored private let journalURL: URL
     @ObservationIgnored private let chunkDirectory: URL
@@ -31,8 +33,11 @@ public final class LibrarySyncCoordinator {
     @ObservationIgnored private var stopped: Bool
 
     public init(store: LibraryStore, transport: any SyncTransport, now: @escaping () -> Date = Date.init,
-                journalURL overrideJournalURL: URL? = nil, active: Bool = true) {
+                journalURL overrideJournalURL: URL? = nil, active: Bool = true, downloadsNoteMediaDuringSync: Bool = true,
+                observeStoreChanges: Bool = true, positionSendInterval: TimeInterval = 30) {
         self.store = store; self.transport = transport; self.now = now
+        self.positionSendInterval = positionSendInterval
+        self.downloadsNoteMediaDuringSync = downloadsNoteMediaDuringSync
         stopped = !active
         let root = store.rootDirectory.appendingPathComponent("Sync", isDirectory: true)
         journalURL = overrideJournalURL ?? root.appendingPathComponent("journal.json")
@@ -50,12 +55,18 @@ public final class LibrarySyncCoordinator {
             journal.collectedTombstones = nil
             journal.reminderCleanupVersion = 1
         }
+        if (journal.listeningCleanupVersion ?? 0) < 1 {
+            journal.collectedTombstones = nil
+            journal.listeningCleanupVersion = 1
+        }
         preferences = journal.preferences
         lastPositionSend = journal.lastPositionSend ?? .distantPast
         status.lastSuccessfulSync = journal.lastSuccessfulSync
         status.requiresAcknowledgement = journal.requiresAcknowledgement
         transport.onEvent = { [weak self] event in try await self?.handle(event) }
-        store.onDurableChange = { [weak self] in Task.detached { @MainActor in self?.localChanged() } }
+        if observeStoreChanges {
+            store.onDurableChange = { [weak self] in Task.detached { @LibrarySyncActor in self?.localChanged() } }
+        }
         if journal.requiresAcknowledgement {
             preferences.mode = .off; status.phase = .unavailable; status.message = SyncFailure.accountChanged.localizedDescription
         }
@@ -112,7 +123,7 @@ public final class LibrarySyncCoordinator {
         let token = generation
         // CloudKit invokes the delegate inside a task-local callback context.
         // New sync work must not inherit it, even when it runs after a debounce.
-        task = Task.detached { @MainActor [weak self] in
+        task = Task.detached { @LibrarySyncActor [weak self] in
             guard let self else { return }
             defer { self.task = nil; self.purgeRemovedDownloads() }
             do { try await self.synchronize(token: token) }
@@ -124,6 +135,27 @@ public final class LibrarySyncCoordinator {
     public func checkpoint() {
         do { try store.checkpoint(); try capture(); try persist() }
         catch { fail(error) }
+    }
+
+    /// Mobile bridges need a completed snapshot, rather than returning while
+    /// the coordinator's detached fetch/merge/send task is still running.
+    public func syncAndWait() async {
+        await task?.value
+        syncNow()
+        await task?.value
+    }
+
+    public func waitForCurrentSync() async { await task?.value }
+
+    /// Fetch attachments separately so a slow recording cannot block the library.
+    public func downloadNoteMedia(book: BookRecord, annotationID: UUID) async throws {
+        guard let identity = book.cloudIdentity,
+              let entity = journal.local["annotation:\(identity):\(annotationID.uuidString)"],
+              !entity.deleted else { return }
+        let token = generation
+        _ = try await checkedAccount()
+        try check(token)
+        try await materializeNoteMedia(try entity.value(SyncedAnnotation.self), bookID: book.id, entityID: entity.id, token: token)
     }
 
     /// Bring the current provider's remote metadata into the local library
@@ -213,8 +245,8 @@ public final class LibrarySyncCoordinator {
         guard !stopped, preferences.mode != .off, !journal.requiresAcknowledgement else { return }
         debounce?.cancel()
         let onlyPositions = journal.pending.values.filter { allowed($0) }.allSatisfy { $0.kind == .position }
-        let seconds = onlyPositions ? max(2, 30 - now().timeIntervalSince(lastPositionSend)) : 2
-        debounce = Task.detached { @MainActor [weak self] in
+        let seconds = onlyPositions ? max(2, positionSendInterval - now().timeIntervalSince(lastPositionSend)) : 2
+        debounce = Task.detached { @LibrarySyncActor [weak self] in
             do { try await Task.sleep(for: .seconds(seconds)); self?.syncNow() } catch {}
         }
     }
@@ -258,7 +290,7 @@ public final class LibrarySyncCoordinator {
         let deferredIDs = Set(journal.deferred.map(\.id)).union(journal.pending.values.filter {
             restoringBooks.contains($0.bookID)
         }.map(\.id))
-        let positionDue = now().timeIntervalSince(lastPositionSend) >= 30
+        let positionDue = positionSendInterval == 0 || now().timeIntervalSince(lastPositionSend) >= positionSendInterval
         let outgoing = journal.pending.values.filter {
             allowed($0) && !deferredIDs.contains($0.id) && ($0.kind != .position || positionDue || $0.deleted)
         }.sorted { $0.id < $1.id }
@@ -410,10 +442,13 @@ public final class LibrarySyncCoordinator {
             if (hasLocalOrigin || journal.local[positionID] != nil) && !(journal.local[positionID]?.deleted == true && book.position == nil) {
                 try add(SyncedPosition(locator: book.position, progress: book.progress, lastOpenedAt: book.lastOpenedAt), identity, .position, "position")
             }
+            if let listening = book.listening, listening.isValid {
+                try add(listening, identity, .listening, "state")
+            }
             for var note in book.annotations {
                 note.anchorStatus = .unknown
                 let drawingFile = store.drawingStore.sceneURL(bookID: book.id, annotationID: note.id)
-                var drawing = note.sketches.isEmpty && note.hasDrawing && FileManager.default.fileExists(atPath: drawingFile.path) ? try manifest(for: drawingFile) : nil
+                var drawing = downloadsNoteMediaDuringSync && note.sketches.isEmpty && note.hasDrawing && FileManager.default.fileExists(atPath: drawingFile.path) ? try manifest(for: drawingFile) : nil
                 drawing?.generation = journal.assetGenerations?["annotation:\(identity):\(note.id.uuidString)"]
                 // Keep remote drawing references while an asset hydration is deferred.
                 let entityID = "annotation:\(identity):\(note.id.uuidString)"
@@ -423,9 +458,9 @@ public final class LibrarySyncCoordinator {
                     let sceneURL = store.drawingStore.sceneURL(bookID: book.id, annotationID: note.id, sketchID: sketch.id)
                     let previewURL = store.drawingStore.previewURL(bookID: book.id, annotationID: note.id, sketchID: sketch.id)
                     let previous = remembered?.sketches?.first { $0.id == sketch.id }
-                    let hasScene = FileManager.default.fileExists(atPath: sceneURL.path)
+                    let hasScene = downloadsNoteMediaDuringSync && FileManager.default.fileExists(atPath: sceneURL.path)
                     var scene = hasScene ? try manifest(for: sceneURL) : previous?.scene
-                    var preview = FileManager.default.fileExists(atPath: previewURL.path) ? try manifest(for: previewURL) : (hasScene ? nil : previous?.preview)
+                    var preview = downloadsNoteMediaDuringSync && FileManager.default.fileExists(atPath: previewURL.path) ? try manifest(for: previewURL) : (hasScene ? nil : previous?.preview)
                     if let generation = journal.assetGenerations?[entityID] {
                         scene?.generation = generation; preview?.generation = generation
                     }
@@ -435,7 +470,7 @@ public final class LibrarySyncCoordinator {
                 let audioAssets = try note.audioRecordings.map { recording in
                     let url = store.audioStore.recordingURL(bookID: book.id, annotationID: note.id, audioID: recording.id)
                     let previous = remembered?.audioRecordings?.first { $0.id == recording.id }
-                    var file = FileManager.default.fileExists(atPath: url.path) ? try manifest(for: url) : previous?.recording
+                    var file = downloadsNoteMediaDuringSync && FileManager.default.fileExists(atPath: url.path) ? try manifest(for: url) : previous?.recording
                     if let generation = journal.assetGenerations?[entityID] { file?.generation = generation }
                     return SyncedAudio(id: recording.id, recording: file)
                 }
@@ -495,13 +530,19 @@ public final class LibrarySyncCoordinator {
         // A book tombstone also suppresses late-arriving child records.
         let parentID = "book:\(remote.bookID):metadata"
         if remote.kind != .book, journal.local[parentID]?.deleted == true { return }
-        let local = journal.pending[remote.id]
+        // Merge even when the last local change was already acknowledged:
+        // another offline device can upload a stale subset under a new server tag.
+        let local = journal.pending[remote.id] ?? (remote.kind == .listening && !remote.deleted
+            && journal.local[remote.id]?.deleted == false ? journal.local[remote.id] : nil)
         let resolved = try local.map { try SyncMerge.resolve(local: $0, remote: remote, ancestor: journal.base[remote.id]) } ?? [remote]
         if remote.kind == .book, resolved.contains(where: { $0.id == remote.id && $0.deleted }) {
             try preserveEditsBeforeBookDeletion(remote.bookID)
         }
         // Materialize recovery copies before replacing or deleting their source drawing.
-        for entity in resolved.sorted(by: { $0.id != remote.id && $1.id == remote.id }) {
+        for var entity in resolved.sorted(by: { $0.id != remote.id && $1.id == remote.id }) {
+            // Drive uses one rolling listening file per device. A merged
+            // upload must never overwrite the other listener's file.
+            if entity.kind == .listening && entity != remote { entity.deviceID = journal.deviceID }
             try await apply(entity, token: token)
             if let generation = try blobs(in: entity).first?.generation {
                 journal.assetGenerations = (journal.assetGenerations ?? [:]).merging([entity.id: generation]) { _, new in new }
@@ -560,6 +601,10 @@ public final class LibrarySyncCoordinator {
             addedAt: nil)
         book.cloudIdentity = entity.bookID
         if entity.deleted, entity.kind != .book {
+            if entity.kind == .listening {
+                if book.listening != nil { book.listening = nil; try store.applyRemoteChanges([book]) }
+                return
+            }
             if entity.kind == .position {
                 book.position = nil; book.progress = 0; try store.applyRemoteChanges([book]); return
             }
@@ -589,25 +634,8 @@ public final class LibrarySyncCoordinator {
         } else if entity.kind == .annotation {
             let value = try entity.value(SyncedAnnotation.self)
             let id = value.annotation.id
-            if !entity.deleted, let drawing = value.drawing {
-                try await materialize(drawing, to: store.drawingStore.sceneURL(bookID: book.id, annotationID: id), token: token, scope: entity.id)
-            }
-            for sketch in value.sketches ?? [] {
-                if let scene = sketch.scene {
-                    try await materialize(scene, to: store.drawingStore.sceneURL(bookID: book.id, annotationID: id, sketchID: sketch.id), token: token, scope: entity.id)
-                }
-                if let preview = sketch.preview {
-                    try await materialize(preview, to: store.drawingStore.previewURL(bookID: book.id, annotationID: id, sketchID: sketch.id), token: token, scope: entity.id)
-                } else {
-                    let url = store.drawingStore.previewURL(bookID: book.id, annotationID: id, sketchID: sketch.id)
-                    if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
-                }
-            }
-            for audio in value.audioRecordings ?? [] {
-                if let recording = audio.recording {
-                    try await materialize(recording, to: store.audioStore.recordingURL(bookID: book.id, annotationID: id, audioID: audio.id),
-                                          token: token, scope: entity.id)
-                }
+            if downloadsNoteMediaDuringSync {
+                try await materializeNoteMedia(value, bookID: book.id, entityID: entity.id, token: token)
             }
             let incomingAudio = Set(value.annotation.audioRecordings.map(\.id))
             removedAudio = (book.annotations.first(where: { $0.id == id })?.audioRecordings ?? [])
@@ -628,6 +656,10 @@ public final class LibrarySyncCoordinator {
             let value = try entity.value(ResearchReminder.self)
             book.reminders.removeAll { $0.id == value.id }
             if !entity.deleted { book.reminders.append(value) }
+        } else if entity.kind == .listening {
+            let value = try entity.value(ListeningState.self)
+            guard entity.id == "listening:\(entity.bookID):state", value.isValid else { throw SyncFailure.unsupportedSchema }
+            book.listening = value
         } else if entity.kind == .position, !entity.deleted {
             let value = try entity.value(SyncedPosition.self)
             book.position = value.locator; book.progress = value.progress; book.lastOpenedAt = value.lastOpenedAt
@@ -642,6 +674,30 @@ public final class LibrarySyncCoordinator {
         if let id = audioAnnotationID {
             for recording in removedAudio {
                 try store.audioStore.deleteRecording(bookID: book.id, annotationID: id, audioID: recording)
+            }
+        }
+    }
+
+    private func materializeNoteMedia(_ value: SyncedAnnotation, bookID: String, entityID: String, token: Int) async throws {
+        let id = value.annotation.id
+        if let drawing = value.drawing {
+            try await materialize(drawing, to: store.drawingStore.sceneURL(bookID: bookID, annotationID: id), token: token, scope: entityID)
+        }
+        for sketch in value.sketches ?? [] {
+            if let scene = sketch.scene {
+                try await materialize(scene, to: store.drawingStore.sceneURL(bookID: bookID, annotationID: id, sketchID: sketch.id), token: token, scope: entityID)
+            }
+            if let preview = sketch.preview {
+                try await materialize(preview, to: store.drawingStore.previewURL(bookID: bookID, annotationID: id, sketchID: sketch.id), token: token, scope: entityID)
+            } else {
+                let url = store.drawingStore.previewURL(bookID: bookID, annotationID: id, sketchID: sketch.id)
+                if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+            }
+        }
+        for audio in value.audioRecordings ?? [] {
+            if let recording = audio.recording {
+                try await materialize(recording, to: store.audioStore.recordingURL(bookID: bookID, annotationID: id, audioID: audio.id),
+                                      token: token, scope: entityID)
             }
         }
     }
@@ -696,7 +752,7 @@ public final class LibrarySyncCoordinator {
         status.phase = .unavailable; status.message = error.localizedDescription
         try persist()
         let transport = transport
-        Task.detached { @MainActor in await transport.stop() }
+        Task.detached { @LibrarySyncActor in await transport.stop() }
     }
 
     private func persist() throws {
@@ -734,7 +790,7 @@ public final class LibrarySyncCoordinator {
                 let delay = max(drive.retryAfter ?? 0, drive.reason == "dailyLimitExceeded" ? 3600 : exponential)
                 retryAfter = Date().addingTimeInterval(delay)
                 debounce?.cancel()
-                debounce = Task.detached { @MainActor [weak self] in
+                debounce = Task.detached { @LibrarySyncActor [weak self] in
                     do { try await Task.sleep(for: .seconds(delay)); self?.syncNow() } catch {}
                 }
             }
@@ -754,7 +810,7 @@ public final class LibrarySyncCoordinator {
             if [3, 4, 6, 7, 23].contains(ns.code), preferences.mode != .off {
                 debounce?.cancel()
                 let delay = max(5, retryAfter.timeIntervalSinceNow)
-                debounce = Task.detached { @MainActor [weak self] in
+                debounce = Task.detached { @LibrarySyncActor [weak self] in
                     do { try await Task.sleep(for: .seconds(delay)); self?.syncNow() } catch {}
                 }
             }
